@@ -4,13 +4,13 @@
 
 Record your **screen**, your **camera**, or **both** (camera bubble on top of the screen) with
 microphone and computer sound, right in the browser. Then download the video, or save it to a
-library on your server where you can organize it, trim it, add subtitles and share a link.
+library on your server where you can organize it, cut it, add subtitles and share a link.
 The whole interface is available in **English and Khmer (ខ្មែរ)**.
 
 ```
 QuietCast/
 ├── frontend/    Next.js 16 + React 19 + Tailwind: recording UI, library, share page
-├── backend/     FastAPI + SQLite: storage, streaming, thumbnails, MP4, trimming (ffmpeg)
+├── backend/     FastAPI + SQLite: storage, streaming, thumbnails, MP4, cutting (ffmpeg)
 └── transcriber/ Speech to text / subtitles: Sota ASR Khmer (ONNX, CPU)
     └── model/   the downloaded model (needs your HF_TOKEN), kept locally
 ```
@@ -41,7 +41,10 @@ QuietCast/
 - **Folders and tags**, filter by either, sort by date, length, size or name
 - Search titles *and* what was said (subtitles)
 - **Share link:** every recording has a watch page (`/watch/<id>`) with the player, subtitles and a download button. Anyone who can reach your QuietCast server can open it
-- Trim (saved as a new copy; the original is kept), rename, download MP4 or the original file, delete
+- **Cut video** like in CapCut / TikTok: a timeline with frame thumbnails, **Split** at the playhead (S),
+  select a piece and **Delete** it, **Delete left / right** (Q / W), drag a cut to fine-tune it, zoom, undo / redo
+  (Ctrl+Z / Ctrl+Shift+Z). Playback skips the removed parts, and the result is saved as a new MP4 (the original is kept)
+- Rename, download MP4 or the original file, delete
 
 > **About click effects.** A browser page cannot see your mouse clicks in other apps, so QuietCast can't
 > highlight those automatically. Instead, pick the laser pointer or spotlight and point and click on the
@@ -71,7 +74,7 @@ It handles Khmer, English and both mixed, with a start and end time for every wo
 ## Requirements
 
 - Node.js 20+ and Python 3.10+
-- [ffmpeg](https://ffmpeg.org/) on your PATH (optional; needed for thumbnails, MP4, trimming and subtitles)
+- [ffmpeg](https://ffmpeg.org/) on your PATH (optional; needed for thumbnails, MP4, cutting and subtitles)
 - A desktop browser: Chrome or Edge recommended. Firefox works; Safari has limited screen/audio support.
 
 ## Run with Docker (easiest)
@@ -170,7 +173,9 @@ On Windows you can instead run `start.ps1` from the project root, which sets eve
 | GET | `/api/recordings/{id}/file?format=original\|mp4&download=true` | Stream (supports Range) or download |
 | GET | `/api/recordings/{id}/thumbnail` | JPEG thumbnail |
 | POST | `/api/recordings/{id}/convert` | Make the share-ready MP4 again (normally automatic) |
+| POST | `/api/recordings/{id}/cut` | Keep `{ "segments": [{ "start": s, "end": s }, ...] }` (in order), joined into a new MP4 recording |
 | POST | `/api/recordings/{id}/trim` | Save `{ "start": s, "end": s }` as a new MP4 recording |
+| GET | `/api/recordings/{id}/filmstrip` | A row of small frames across the video (JPEG), for the cut timeline |
 | POST | `/api/recordings/{id}/transcribe` | Start speech to text (subtitles) in the background |
 | GET | `/api/recordings/{id}/captions?format=vtt\|srt\|txt&download=true` | Subtitles / transcript file |
 | GET | `/api/recordings/{id}/transcript` | Transcript JSON: text, caption lines and word timings |

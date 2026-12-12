@@ -15,13 +15,16 @@ from .config import CORS_ORIGINS, FFMPEG, MAX_UPLOAD_MB, THUMBS_DIR, TRANSCRIBER
 from .db import connect, init_db, row_to_dict
 from .media import (
     captions_path,
+    FILMSTRIP_FRAMES,
     convert_to_mp4,
+    cut_recording,
+    filmstrip_path,
+    make_filmstrip,
     make_thumbnail,
     process_new_recording,
     remove_captions,
     transcribe_recording,
     transcriber_health,
-    trim_recording,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -298,6 +301,7 @@ def delete_recording(rec_id: str) -> None:
         if extra and extra != row["filename"]:
             (VIDEOS_DIR / extra).unlink(missing_ok=True)
     (THUMBS_DIR / f"{rec_id}.jpg").unlink(missing_ok=True)
+    filmstrip_path(rec_id).unlink(missing_ok=True)
     remove_captions(rec_id)
     with connect() as conn:
         conn.execute("DELETE FROM recordings WHERE id = ?", (rec_id,))
@@ -351,24 +355,41 @@ class TrimRequest(BaseModel):
     end: float = Field(gt=0)
 
 
-@app.post("/api/recordings/{rec_id}/trim", response_model=Recording, status_code=201)
-def trim(rec_id: str, body: TrimRequest, background: BackgroundTasks) -> Recording:
-    """Save [start, end] as a NEW recording (share-ready MP4). The original is left untouched."""
+class Segment(BaseModel):
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+
+class CutRequest(BaseModel):
+    """The parts to KEEP, in order. Everything else is cut out."""
+    segments: list[Segment] = Field(min_length=1, max_length=200)
+
+
+def _new_cut(row: dict, segments: list[tuple[float, float]], suffix: str, background: BackgroundTasks) -> Recording:
+    """Save the kept `segments` of `row` as a NEW recording (share-ready MP4). The original is untouched."""
     if not FFMPEG:
         raise HTTPException(501, "ffmpeg is not installed on the server")
-    row = _get_row(rec_id)
-    end = min(body.end, row["duration_sec"]) if row["duration_sec"] else body.end
-    if end - body.start < 0.5:
-        raise HTTPException(400, "The trimmed part must be at least 0.5 seconds long")
+    limit = row["duration_sec"] or float("inf")
+    clean: list[tuple[float, float]] = []
+    for start, end in segments:
+        end = min(end, limit)
+        if end - start < 0.05:
+            continue  # nothing left of it after clamping
+        if clean and start < clean[-1][1] - 1e-3:
+            raise HTTPException(400, "Segments must be in order and must not overlap")
+        clean.append((start, end))
+    total = sum(e - s for s, e in clean)
+    if total < 0.5:
+        raise HTTPException(400, "The part you keep must be at least 0.5 seconds long")
     new_id = uuid.uuid4().hex
     filename = f"{new_id}.mp4"
     new = {
         "id": new_id,
-        "title": f"{row['title']} (trimmed)"[:200],
+        "title": f"{row['title']} ({suffix})"[:200],
         "filename": filename,
         "mime_type": "video/mp4",
         "size_bytes": 0,
-        "duration_sec": round(end - body.start, 3),
+        "duration_sec": round(total, 3),
         "mode": row["mode"],
         "width": row["width"],
         "height": row["height"],
@@ -384,8 +405,34 @@ def trim(rec_id: str, body: TrimRequest, background: BackgroundTasks) -> Recordi
     marks = ", ".join("?" for _ in new)
     with connect() as conn:
         conn.execute(f"INSERT INTO recordings ({cols}) VALUES ({marks})", tuple(new.values()))
-    background.add_task(trim_recording, new_id, row["filename"], filename, body.start, end)
+    background.add_task(cut_recording, new_id, row["filename"], filename, clean)
     return _serialize(new)
+
+
+@app.post("/api/recordings/{rec_id}/trim", response_model=Recording, status_code=201)
+def trim(rec_id: str, body: TrimRequest, background: BackgroundTasks) -> Recording:
+    """Save [start, end] as a new recording. The original is left untouched."""
+    return _new_cut(_get_row(rec_id), [(body.start, body.end)], "trimmed", background)
+
+
+@app.post("/api/recordings/{rec_id}/cut", response_model=Recording, status_code=201)
+def cut(rec_id: str, body: CutRequest, background: BackgroundTasks) -> Recording:
+    """Keep only the given segments, joined in order, as a new recording. The original is left untouched."""
+    return _new_cut(_get_row(rec_id), [(s.start, s.end) for s in body.segments], "edited", background)
+
+
+@app.get("/api/recordings/{rec_id}/filmstrip")
+def get_filmstrip(rec_id: str):
+    """A row of small frames across the whole video (made once, then cached), for the cut timeline."""
+    row = _get_row(rec_id)
+    path = filmstrip_path(rec_id)
+    if not path.exists():
+        if not FFMPEG:
+            raise HTTPException(501, "ffmpeg is not installed on the server")
+        name = row["mp4_filename"] or row["filename"]
+        if not (VIDEOS_DIR / name).exists() or not make_filmstrip(rec_id, name, row["duration_sec"]):
+            raise HTTPException(404, "Could not make a filmstrip")
+    return FileResponse(path, media_type="image/jpeg", headers={"X-Frames": str(FILMSTRIP_FRAMES)})
 
 
 @app.post("/api/recordings/{rec_id}/transcribe", response_model=Recording)

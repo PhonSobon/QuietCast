@@ -18,12 +18,13 @@ import {
   listRecordings,
   thumbnailUrl,
   transcribeRecording,
-  trimRecording,
+  cutRecording,
   updateRecording,
   watchUrl,
 } from "@/lib/api";
 import { formatBytes, formatDate, formatDuration } from "@/lib/format";
 import { type TFunction, useT } from "@/lib/i18n";
+import CutEditor from "./CutEditor";
 import SeekableVideo from "./SeekableVideo";
 import {
   CaptionsIcon,
@@ -593,16 +594,18 @@ function RecordingModal({
             )}
 
             {trimming && (
-              <TrimPanel
+              <CutEditor
+                recId={rec.id}
                 duration={rec.duration_sec}
                 videoRef={videoRef}
                 busy={busy}
                 onCancel={() => setTrimming(false)}
-                onSave={(start, end) =>
+                onSave={(segments) =>
                   run(async () => {
-                    onCreated(await trimRecording(rec.id, start, end));
+                    const made = await cutRecording(rec.id, segments);
+                    onCreated(made);
                     setTrimming(false);
-                    setNotice(t("trim.saved", { d: formatDuration(end - start), title: rec.title }));
+                    setNotice(t("cut.saved", { d: formatDuration(made.duration_sec), title: rec.title }));
                   })
                 }
               />
@@ -767,9 +770,9 @@ function RecordingModal({
                   setTrimming(true);
                 }}
                 disabled={!ffmpeg || trimming || fileNotReady(rec)}
-                title={ffmpeg ? t("trim.title") : t("modal.noFfmpeg")}
+                title={ffmpeg ? t("cut.title") : t("modal.noFfmpeg")}
               >
-                <ScissorsIcon /> {t("trim.button")}
+                <ScissorsIcon /> {t("cut.button")}
               </button>
             </div>
             <details className="group">
@@ -844,121 +847,6 @@ function Meta({ label, value, wide }: { label: string; value: string; wide?: boo
       <dt className="text-xs text-muted">{label}</dt>
       <dd className="tabular-nums text-gray-200">{value}</dd>
     </div>
-  );
-}
-
-// ------------------------------------------------------------------ trim
-
-function TrimPanel({
-  duration: known,
-  videoRef,
-  busy,
-  onCancel,
-  onSave,
-}: {
-  duration: number;
-  videoRef: React.RefObject<HTMLVideoElement | null>;
-  busy: boolean;
-  onCancel: () => void;
-  onSave: (start: number, end: number) => void;
-}) {
-  const t = useT();
-  const playerDuration = useCallback(() => {
-    const d = videoRef.current?.duration;
-    return d && Number.isFinite(d) ? d : 0;
-  }, [videoRef]);
-  const [duration, setDuration] = useState(() => known || playerDuration());
-  const [start, setStart] = useState(0);
-  const [end, setEnd] = useState(() => known || playerDuration());
-  const stopAt = useRef<number | null>(null);
-
-  // the player may learn the real duration after this panel opens
-  useEffect(() => {
-    if (duration) return;
-    const id = setInterval(() => {
-      const d = playerDuration();
-      if (d) {
-        setDuration(d);
-        setEnd(d);
-      }
-    }, 500);
-    return () => clearInterval(id);
-  }, [duration, playerDuration]);
-
-  // "Preview" stops playback at the end point
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    const onTime = () => {
-      if (stopAt.current !== null && v.currentTime >= stopAt.current) {
-        v.pause();
-        stopAt.current = null;
-      }
-    };
-    v.addEventListener("timeupdate", onTime);
-    return () => v.removeEventListener("timeupdate", onTime);
-  }, [videoRef]);
-
-  const here = () => Math.round((videoRef.current?.currentTime ?? 0) * 10) / 10;
-  const valid = duration > 0 && end - start >= 0.5;
-  const pct = (x: number) => (duration ? `${(Math.min(Math.max(x, 0), duration) / duration) * 100}%` : "0%");
-  const preview = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.currentTime = start;
-    stopAt.current = end;
-    void v.play().catch(() => {});
-  };
-
-  const timeInput = (label: string, value: number, set: (v: number) => void, setHere: () => void) => (
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="w-14 text-xs font-medium text-muted">{label}</span>
-      <input
-        type="number"
-        className="select w-24 py-1.5 font-mono"
-        min={0}
-        max={duration || undefined}
-        step={0.1}
-        value={Math.round(value * 10) / 10}
-        onChange={(e) => set(Math.min(Math.max(Number(e.target.value) || 0, 0), duration || Infinity))}
-        aria-label={t("trim.seconds", { label })}
-      />
-      <span className="font-mono text-xs text-muted">{formatDuration(value)}</span>
-      <button className="btn btn-ghost px-2 py-1 text-xs" onClick={setHere}>
-        {t("trim.useCurrent")}
-      </button>
-    </div>
-  );
-
-  return (
-    <section className="space-y-3 rounded-xl border border-line bg-white/[0.03] p-4 text-sm">
-      <div className="flex items-center justify-between">
-        <h3 className="flex items-center gap-1.5 font-semibold">
-          <ScissorsIcon /> {t("trim.title")}
-        </h3>
-        <span className="text-xs text-muted">
-          {t("trim.keeps", { a: formatDuration(Math.max(0, end - start)), b: formatDuration(duration) })}
-        </span>
-      </div>
-      <div className="relative h-2 rounded-full bg-white/10" aria-hidden="true">
-        <div className="absolute inset-y-0 rounded-full bg-brand" style={{ left: pct(start), right: `calc(100% - ${pct(end)})` }} />
-      </div>
-      <p className="text-xs text-muted">{t("trim.help")}</p>
-      {timeInput(t("trim.start"), start, setStart, () => setStart(Math.min(here(), end)))}
-      {timeInput(t("trim.end"), end, setEnd, () => setEnd(Math.max(here(), start)))}
-      {!valid && duration > 0 && <p className="text-xs text-amber-300">{t("trim.tooShort")}</p>}
-      <div className="flex flex-wrap gap-2">
-        <button className="btn btn-primary py-1.5" disabled={!valid || busy} onClick={() => onSave(start, end)}>
-          {t("trim.save")}
-        </button>
-        <button className="btn btn-secondary py-1.5" disabled={!valid} onClick={preview}>
-          <PlayIcon /> {t("trim.preview")}
-        </button>
-        <button className="btn btn-ghost py-1.5" onClick={onCancel}>
-          {t("common.cancel")}
-        </button>
-      </div>
-    </section>
   );
 }
 

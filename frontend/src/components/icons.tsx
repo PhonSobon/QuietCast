@@ -354,3 +354,25 @@ export const GridIcon = (p: IconProps) =>
     </>,
     p,
   );
+
+export const RedoIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="m15 14 5-5-5-5" />
+      <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+    </>,
+    p,
+  );
+
+/** Split at the playhead (a cut line between two clips). */
+export const SplitIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M12 3v18" />
+      <rect x="3" y="7" width="6" height="10" rx="1.5" />
+      <rect x="15" y="7" width="6" height="10" rx="1.5" />
+    </>,
+    p,
+  );
+
+export const MinusIcon = (p: IconProps) => base(<path d="M5 12h14" />, p);

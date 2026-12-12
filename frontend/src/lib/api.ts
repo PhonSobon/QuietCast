@@ -104,6 +104,15 @@ export function trimRecording(id: string, start: number, end: number) {
   });
 }
 
+/** Keep only `segments` (in order) and join them into a NEW recording (share-ready MP4). The original is kept. */
+export function cutRecording(id: string, segments: { start: number; end: number }[]) {
+  return request<Recording>(`/api/recordings/${id}/cut`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ segments }),
+  });
+}
+
 /** Speech to text (Khmer / English) with Sota ASR; makes subtitles (server-side, async). */
 export function transcribeRecording(id: string) {
   return request<Recording>(`/api/recordings/${id}/transcribe`, { method: "POST" });
@@ -142,6 +151,11 @@ export function fileUrl(id: string, opts: { format?: "original" | "mp4"; downloa
 
 export function thumbnailUrl(id: string) {
   return `${API_URL}/api/recordings/${id}/thumbnail`;
+}
+
+/** A row of small frames across the whole video, for the cut editor's timeline. */
+export function filmstripUrl(id: string) {
+  return `${API_URL}/api/recordings/${id}/filmstrip`;
 }
 
 /** The page where anyone who can reach this app can watch a recording. */

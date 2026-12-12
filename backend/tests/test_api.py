@@ -178,3 +178,28 @@ def test_trim_creates_new_mp4_and_keeps_original(client, sample_webm):
     info = subprocess.run([FFMPEG, "-hide_banner", "-i", str(out)], capture_output=True, text=True).stderr
     assert "Video: h264" in info and "Duration: 00:00:01" in info
     assert client.get(f"/api/recordings/{rid}").status_code == 200  # original still there
+
+
+def test_cut_joins_kept_segments(client, sample_webm):
+    rid = _upload(client, sample_webm).json()["id"]
+    bad = client.post(f"/api/recordings/{rid}/cut", json={"segments": [{"start": 1, "end": 1.5}, {"start": 0.2, "end": 0.6}]})
+    assert bad.status_code == 400  # out of order
+    assert client.post(f"/api/recordings/{rid}/cut", json={"segments": []}).status_code == 422
+    r = client.post(f"/api/recordings/{rid}/cut", json={"segments": [{"start": 0, "end": 0.5}, {"start": 1.2, "end": 1.9}]})
+    assert r.status_code == 201 and r.json()["duration_sec"] == 1.2
+    new = client.get(f"/api/recordings/{r.json()['id']}").json()
+    assert new["title"].endswith("(edited)") and new["convert_status"] == "done" and new["size_bytes"] > 0
+    out = Path(_TMP) / "cut.mp4"
+    out.write_bytes(client.get(f"/api/recordings/{new['id']}/file").content)
+    info = subprocess.run([FFMPEG, "-hide_banner", "-i", str(out)], capture_output=True, text=True).stderr
+    assert "Video: h264" in info and "Audio: aac" in info, info
+    secs = float(info.split("Duration: 00:00:", 1)[1][:5])
+    assert 1.1 <= secs <= 1.35, info  # 0.5 s + 0.7 s joined
+
+
+def test_filmstrip(client, sample_webm):
+    rid = _upload(client, sample_webm).json()["id"]
+    r = client.get(f"/api/recordings/{rid}/filmstrip")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content[:2] == b"\xff\xd8"
+    client.delete(f"/api/recordings/{rid}")
+    assert not (Path(_TMP) / "thumbnails" / f"{rid}_strip.jpg").exists()

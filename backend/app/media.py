@@ -53,10 +53,22 @@ def make_thumbnail(rec_id: str, filename: str) -> None:
             conn.execute("UPDATE recordings SET has_thumbnail = 1 WHERE id = ?", (rec_id,))
 
 
+def _stream_info(src: Path) -> list[str]:
+    """ffmpeg's stream lines for `src` (no output file: ffmpeg prints the input info and exits)."""
+    if not FFMPEG:
+        return []
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-i", str(src)], capture_output=True, timeout=60
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    return [line for line in proc.stderr.decode(errors="ignore").splitlines() if "Stream #" in line]
+
+
 def _video_codec(src: Path) -> str:
     """Name of the first video stream's codec (e.g. 'h264', 'vp9'), or '' if unknown."""
-    _, err = _ffmpeg(["-i", str(src)])  # no output file: ffmpeg prints the stream info and exits
-    for line in err.splitlines():
+    for line in _stream_info(src):
         if "Video:" in line:
             return line.split("Video:", 1)[1].strip().split()[0].rstrip(",")
     return ""
@@ -208,20 +220,47 @@ def process_new_recording(rec_id: str, filename: str, transcribe: bool) -> None:
         transcribe_recording(rec_id)
 
 
-# ------------------------------------------------------------------ trim
+# ------------------------------------------------------------------ trim / cut
 
-def trim_recording(rec_id: str, source: str, out_name: str, start: float, end: float) -> None:
-    """Cut [start, end] seconds out of `source` into a new share-ready MP4 (frame-accurate re-encode)."""
+def _has_audio(src: Path) -> bool:
+    return any("Audio:" in line for line in _stream_info(src))
+
+
+_ENCODE = [
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+]
+_EVEN = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def cut_recording(rec_id: str, source: str, out_name: str, segments: list[tuple[float, float]]) -> None:
+    """
+    Keep only `segments` ([start, end] seconds, in order) of `source` and join them into a new
+    share-ready MP4 (frame-accurate re-encode), like Split + Delete in a video editor.
+    """
     src = VIDEOS_DIR / source
     dst = VIDEOS_DIR / out_name
-    ok = _run([
-        "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
-        str(dst),
-    ])
+    if len(segments) == 1:
+        start, end = segments[0]
+        ok = _run([
+            "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
+            "-map", "0:v:0", "-map", "0:a:0?", "-vf", _EVEN, *_ENCODE, str(dst),
+        ])
+    else:
+        audio = _has_audio(src)
+        parts, labels = [], []
+        for i, (start, end) in enumerate(segments):
+            parts.append(f"[0:v:0]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{i}]")
+            labels.append(f"[v{i}]")
+            if audio:
+                parts.append(f"[0:a:0]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{i}]")
+                labels.append(f"[a{i}]")
+        n = len(segments)
+        outs = "[vc][ac]" if audio else "[vc]"
+        parts.append(f"{''.join(labels)}concat=n={n}:v=1:a={1 if audio else 0}{outs}")
+        parts.append(f"[vc]{_EVEN}[vout]")
+        maps = ["-map", "[vout]"] + (["-map", "[ac]"] if audio else [])
+        ok = _run(["-i", str(src), "-filter_complex", ";".join(parts), *maps, *_ENCODE, str(dst)])
     with connect() as conn:
         if ok and dst.exists():
             conn.execute(
@@ -233,3 +272,27 @@ def trim_recording(rec_id: str, source: str, out_name: str, start: float, end: f
             conn.execute("UPDATE recordings SET convert_status = 'failed' WHERE id = ?", (rec_id,))
     if ok:
         make_thumbnail(rec_id, out_name)
+
+
+def trim_recording(rec_id: str, source: str, out_name: str, start: float, end: float) -> None:
+    """Cut [start, end] seconds out of `source` into a new share-ready MP4."""
+    cut_recording(rec_id, source, out_name, [(start, end)])
+
+
+def filmstrip_path(rec_id: str) -> Path:
+    return THUMBS_DIR / f"{rec_id}_strip.jpg"
+
+
+FILMSTRIP_FRAMES = 12
+
+
+def make_filmstrip(rec_id: str, filename: str, duration: float) -> bool:
+    """One JPEG with FILMSTRIP_FRAMES small frames side by side, for the cut editor's timeline."""
+    dst = filmstrip_path(rec_id)
+    rate = FILMSTRIP_FRAMES / duration if duration > 0 else 1
+    ok = _run([
+        "-i", str(VIDEOS_DIR / filename),
+        "-vf", f"fps={rate:.5f},scale=-2:72,tile={FILMSTRIP_FRAMES}x1",
+        "-frames:v", "1", "-q:v", "5", str(dst),
+    ])
+    return ok and dst.exists()

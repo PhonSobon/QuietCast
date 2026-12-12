@@ -110,3 +110,8 @@ video::cue {
 .animate-pop {
   animation: pop-in 0.16s ease-out;
 }
+
+/* cut editor: a removed piece on the timeline */
+.cut-removed {
+  background: repeating-linear-gradient(135deg, rgb(0 0 0 / 0.78) 0 6px, rgb(40 40 48 / 0.78) 6px 12px);
+}
