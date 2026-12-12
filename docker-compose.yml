@@ -3,8 +3,8 @@
 #   cp .env.example .env        # add HF_TOKEN=hf_... for the speech-to-text model
 #   docker compose up --build   # then open http://localhost:3300
 #
-# Models are NOT baked into images. They live in ./denoiser/model and ./transcriber/model
-# (mounted into the containers) and are downloaded on first start if missing.
+# The speech-to-text model is NOT baked into the image. It lives in ./transcriber/model
+# (mounted into the container) and is downloaded on first start if missing.
 
 services:
   frontend:
@@ -26,20 +26,9 @@ services:
     environment:
       STORAGE_DIR: /data
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3300,http://127.0.0.1:3300}
-      DENOISER_URL: http://denoiser:8001
       TRANSCRIBER_URL: http://transcriber:8002
     volumes:
       - ${STORAGE_PATH:-./backend/storage}:/data   # recordings, thumbnails, subtitles, database
-    restart: unless-stopped
-
-  denoiser:
-    build: ./denoiser
-    ports:
-      - "127.0.0.1:${DENOISER_PORT:-8301}:8001"   # only for health checks; the backend uses the internal network
-    environment:
-      SAMPLE_RATE: ${DENOISE_SAMPLE_RATE:-16000}
-    volumes:
-      - ./denoiser/model:/app/model      # NVIDIA RE-USE (downloaded on first start)
     restart: unless-stopped
 
   transcriber:

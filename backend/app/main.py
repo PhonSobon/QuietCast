@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import uuid
@@ -10,13 +11,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .config import CORS_ORIGINS, DENOISER_URL, FFMPEG, MAX_UPLOAD_MB, THUMBS_DIR, TRANSCRIBER_URL, VIDEOS_DIR
+from .config import CORS_ORIGINS, FFMPEG, MAX_UPLOAD_MB, THUMBS_DIR, TRANSCRIBER_URL, VIDEOS_DIR
 from .db import connect, init_db, row_to_dict
 from .media import (
     captions_path,
     convert_to_mp4,
-    denoise_then_convert,
-    denoiser_health,
     make_thumbnail,
     process_new_recording,
     remove_captions,
@@ -59,17 +58,37 @@ class Recording(BaseModel):
     has_thumbnail: bool
     has_mp4: bool
     convert_status: str
-    has_denoised: bool
-    denoise_status: str
-    denoise_error: str | None
     has_transcript: bool
     transcript_status: str
     transcript_error: str | None
+    folder: str
+    tags: list[str]
     created_at: str
 
 
 class RecordingUpdate(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+    """Only the fields that are sent are changed."""
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    folder: str | None = Field(default=None, max_length=60)
+    tags: list[str] | None = Field(default=None, max_length=20)
+
+
+def _clean_tags(tags: list[str]) -> list[str]:
+    """Trimmed, lower-cased, de-duplicated tags of at most 30 characters, order kept."""
+    out: list[str] = []
+    for t in tags:
+        t = " ".join(t.split()).lower()[:30]
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def _load_tags(raw: str | None) -> list[str]:
+    try:
+        tags = json.loads(raw or "[]")
+        return [str(t) for t in tags] if isinstance(tags, list) else []
+    except ValueError:
+        return []
 
 
 def _serialize(row: dict) -> Recording:
@@ -85,12 +104,11 @@ def _serialize(row: dict) -> Recording:
         has_thumbnail=bool(row["has_thumbnail"]),
         has_mp4=bool(row["mp4_filename"]),
         convert_status=row["convert_status"],
-        has_denoised=bool(row.get("denoised_filename")),
-        denoise_status=row.get("denoise_status") or "none",
-        denoise_error=row.get("denoise_error"),
         has_transcript=(row.get("transcript_status") or "none") == "done",
         transcript_status=row.get("transcript_status") or "none",
         transcript_error=row.get("transcript_error"),
+        folder=row.get("folder") or "",
+        tags=_load_tags(row.get("tags")),
         created_at=row["created_at"],
     )
 
@@ -109,22 +127,12 @@ def _safe_name(title: str) -> str:
 
 @app.get("/api/health")
 def health() -> dict:
-    den = denoiser_health()
     tr = transcriber_health()
     return {
         "status": "ok",
         "ffmpeg": bool(FFMPEG),
-        "denoiser": {"available": bool(den.get("ok")) and bool(FFMPEG), "device": den.get("device"), "error": den.get("error")},
         "transcriber": {"available": bool(tr.get("ok")) and bool(FFMPEG), "languages": tr.get("languages"), "error": tr.get("error")},
     }
-
-
-def _start_denoise(rec_id: str, filename: str, background: BackgroundTasks) -> None:
-    with connect() as conn:
-        conn.execute(
-            "UPDATE recordings SET denoise_status = 'processing', denoise_error = NULL WHERE id = ?", (rec_id,)
-        )
-    background.add_task(denoise_then_convert, rec_id, filename)
 
 
 def _mark_transcribing(rec_id: str) -> None:
@@ -134,16 +142,59 @@ def _mark_transcribing(rec_id: str) -> None:
         )
 
 
+SORTS = {
+    "newest": "created_at DESC",
+    "oldest": "created_at ASC",
+    "longest": "duration_sec DESC, created_at DESC",
+    "largest": "size_bytes DESC, created_at DESC",
+    "title": "title COLLATE NOCASE ASC",
+}
+
+
 @app.get("/api/recordings", response_model=list[Recording])
-def list_recordings(q: str | None = None) -> list[Recording]:
-    sql, params = "SELECT * FROM recordings", []
+def list_recordings(
+    q: str | None = None,
+    folder: str | None = None,
+    tag: str | None = None,
+    sort: Literal["newest", "oldest", "longest", "largest", "title"] = "newest",
+) -> list[Recording]:
+    """List recordings. `folder=""` means "not in a folder"; leave it out for all folders."""
+    where, params = [], []
     if q:
-        sql += " WHERE title LIKE ? OR transcript_text LIKE ?"  # search inside transcripts too
+        where.append("(title LIKE ? OR transcript_text LIKE ?)")  # search inside transcripts too
         params += [f"%{q}%", f"%{q}%"]
-    sql += " ORDER BY created_at DESC"
+    if folder is not None:
+        where.append("folder = ?")
+        params.append(folder.strip())
+    sql = "SELECT * FROM recordings"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += f" ORDER BY {SORTS[sort]}"
     with connect() as conn:
-        rows = conn.execute(sql, params).fetchall()
-    return [_serialize(dict(r)) for r in rows]
+        rows = [_serialize(dict(r)) for r in conn.execute(sql, params).fetchall()]
+    if tag:
+        tag = tag.strip().lower()
+        rows = [r for r in rows if tag in r.tags]
+    return rows
+
+
+@app.get("/api/library")
+def library_index() -> dict:
+    """Folders and tags in use, with how many recordings each has (for the library sidebar)."""
+    with connect() as conn:
+        rows = conn.execute("SELECT folder, tags FROM recordings").fetchall()
+    folders: dict[str, int] = {}
+    tags: dict[str, int] = {}
+    for r in rows:
+        folders[r["folder"] or ""] = folders.get(r["folder"] or "", 0) + 1
+        for t in _load_tags(r["tags"]):
+            tags[t] = tags.get(t, 0) + 1
+    return {
+        "total": len(rows),
+        "unfiled": folders.pop("", 0),
+        "folders": [{"name": k, "count": v} for k, v in sorted(folders.items(), key=lambda kv: kv[0].lower())],
+        "tags": [{"name": k, "count": v} for k, v in sorted(tags.items(), key=lambda kv: (-kv[1], kv[0]))],
+    }
 
 
 @app.post("/api/recordings", response_model=Recording, status_code=201)
@@ -155,8 +206,9 @@ async def upload_recording(
     mode: Literal["screen", "camera", "screen_camera"] = Form("screen"),
     width: int | None = Form(None),
     height: int | None = Form(None),
-    denoise: bool = Form(False),
     transcribe: bool = Form(False),
+    folder: str = Form(""),
+    tags: str = Form(""),  # comma-separated
 ) -> Recording:
     mime = (file.content_type or "").split(";")[0].strip().lower()
     if mime not in ALLOWED_TYPES:
@@ -195,8 +247,9 @@ async def upload_recording(
         # a share-ready MP4 is made in the background whenever ffmpeg is available
         "mp4_filename": filename if mime == "video/mp4" and not FFMPEG else None,
         "convert_status": "processing" if FFMPEG else ("done" if mime == "video/mp4" else "none"),
-        "denoise_status": "none",
         "transcript_status": "none",
+        "folder": folder.strip()[:60],
+        "tags": json.dumps(_clean_tags(tags.split(",")), ensure_ascii=False),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     cols = ", ".join(row)
@@ -204,17 +257,12 @@ async def upload_recording(
     with connect() as conn:
         conn.execute(f"INSERT INTO recordings ({cols}) VALUES ({marks})", tuple(row.values()))
     background.add_task(make_thumbnail, rec_id, filename)
-    want_denoise = denoise and bool(DENOISER_URL) and bool(FFMPEG)
     want_transcript = transcribe and bool(TRANSCRIBER_URL) and bool(FFMPEG)
-    if want_denoise:
-        with connect() as conn:
-            conn.execute("UPDATE recordings SET denoise_status = 'processing' WHERE id = ?", (rec_id,))
-        row["denoise_status"] = "processing"
     if want_transcript:
         _mark_transcribing(rec_id)
         row["transcript_status"] = "processing"
-    if want_denoise or want_transcript or FFMPEG:
-        background.add_task(process_new_recording, rec_id, filename, want_denoise, want_transcript)
+    if want_transcript or FFMPEG:
+        background.add_task(process_new_recording, rec_id, filename, want_transcript)
     return _serialize(row)
 
 
@@ -226,8 +274,19 @@ def get_recording(rec_id: str) -> Recording:
 @app.patch("/api/recordings/{rec_id}", response_model=Recording)
 def update_recording(rec_id: str, body: RecordingUpdate) -> Recording:
     _get_row(rec_id)
-    with connect() as conn:
-        conn.execute("UPDATE recordings SET title = ? WHERE id = ?", (body.title.strip(), rec_id))
+    changes: dict[str, str] = {}
+    if body.title is not None:
+        if not body.title.strip():
+            raise HTTPException(422, "Title cannot be empty")
+        changes["title"] = body.title.strip()
+    if body.folder is not None:
+        changes["folder"] = body.folder.strip()
+    if body.tags is not None:
+        changes["tags"] = json.dumps(_clean_tags(body.tags), ensure_ascii=False)
+    if changes:
+        sets = ", ".join(f"{k} = ?" for k in changes)  # keys come from the fixed list above
+        with connect() as conn:
+            conn.execute(f"UPDATE recordings SET {sets} WHERE id = ?", (*changes.values(), rec_id))
     return _serialize(_get_row(rec_id))
 
 
@@ -235,8 +294,8 @@ def update_recording(rec_id: str, body: RecordingUpdate) -> Recording:
 def delete_recording(rec_id: str) -> None:
     row = _get_row(rec_id)
     (VIDEOS_DIR / row["filename"]).unlink(missing_ok=True)
-    for extra in (row["mp4_filename"], row["denoised_filename"]):
-        if extra:
+    for extra in (row["mp4_filename"], row.get("denoised_filename")):
+        if extra and extra != row["filename"]:
             (VIDEOS_DIR / extra).unlink(missing_ok=True)
     (THUMBS_DIR / f"{rec_id}.jpg").unlink(missing_ok=True)
     remove_captions(rec_id)
@@ -246,15 +305,10 @@ def delete_recording(rec_id: str) -> None:
 
 @app.get("/api/recordings/{rec_id}/file")
 def get_file(
-    rec_id: str, format: Literal["original", "mp4", "denoised"] = "original", download: bool = False
+    rec_id: str, format: Literal["original", "mp4"] = "original", download: bool = False
 ):
     row = _get_row(rec_id)
-    suffix = ""
-    if format == "denoised":
-        if not row["denoised_filename"]:
-            raise HTTPException(404, "No noise-removed version yet")
-        name, mime, suffix = row["denoised_filename"], row["mime_type"], "_clean"
-    elif format == "mp4":
+    if format == "mp4":
         if not row["mp4_filename"]:
             raise HTTPException(404, "MP4 version not available - convert it first")
         name, mime = row["mp4_filename"], "video/mp4"
@@ -266,7 +320,7 @@ def get_file(
     return FileResponse(
         path,
         media_type=mime,
-        filename=f"{_safe_name(row['title'])}{suffix}{path.suffix}",
+        filename=f"{_safe_name(row['title'])}{path.suffix}",
         content_disposition_type="attachment" if download else "inline",
     )
 
@@ -321,32 +375,17 @@ def trim(rec_id: str, body: TrimRequest, background: BackgroundTasks) -> Recordi
         "has_thumbnail": 0,
         "mp4_filename": None,
         "convert_status": "processing",  # becomes "done" when the file exists
-        "denoise_status": "none",
         "transcript_status": "none",
+        "folder": row.get("folder") or "",
+        "tags": row.get("tags") or "[]",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     cols = ", ".join(new)
     marks = ", ".join("?" for _ in new)
     with connect() as conn:
         conn.execute(f"INSERT INTO recordings ({cols}) VALUES ({marks})", tuple(new.values()))
-    # cut from the clean-audio version when noise removal has run
-    source = row.get("denoised_filename") or row["filename"]
-    background.add_task(trim_recording, new_id, source, filename, body.start, end)
+    background.add_task(trim_recording, new_id, row["filename"], filename, body.start, end)
     return _serialize(new)
-
-
-@app.post("/api/recordings/{rec_id}/denoise", response_model=Recording)
-def denoise(rec_id: str, background: BackgroundTasks) -> Recording:
-    """Remove background noise with NVIDIA NemotronLabs RE-USE (runs in the background)."""
-    if not FFMPEG:
-        raise HTTPException(501, "ffmpeg is not installed on the server")
-    if not DENOISER_URL:
-        raise HTTPException(501, "AI noise removal is disabled (DENOISER_URL is empty)")
-    row = _get_row(rec_id)
-    if row["denoise_status"] == "processing":
-        return _serialize(row)
-    _start_denoise(rec_id, row["filename"], background)
-    return _serialize(_get_row(rec_id))
 
 
 @app.post("/api/recordings/{rec_id}/transcribe", response_model=Recording)

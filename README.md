@@ -1,20 +1,51 @@
 # QuietCast
 
-> Record your screen and camera, then clean up the sound with AI. Runs on your own computer, no GPU needed.
+> Record your screen and camera in the browser, add Khmer / English subtitles, and share a link. Runs on your own computer.
 
 Record your **screen**, your **camera**, or **both** (camera bubble on top of the screen) with
-microphone and system audio, right in the browser. Then download the video or save it to a
-library on the server.
+microphone and computer sound, right in the browser. Then download the video, or save it to a
+library on your server where you can organize it, trim it, add subtitles and share a link.
+The whole interface is available in **English and Khmer (ខ្មែរ)**.
 
 ```
 QuietCast/
-├── frontend/   Next.js 16 + React 19 + Tailwind: recording UI and library
-├── backend/    FastAPI + SQLite: storage, streaming, thumbnails, MP4 conversion (ffmpeg)
-├── denoiser/   AI noise removal: NVIDIA NemotronLabs RE-USE running on the CPU
-│   └── model/  the downloaded model (weights + code + license), kept locally
+├── frontend/    Next.js 16 + React 19 + Tailwind: recording UI, library, share page
+├── backend/     FastAPI + SQLite: storage, streaming, thumbnails, MP4, trimming (ffmpeg)
 └── transcriber/ Speech to text / subtitles: Sota ASR Khmer (ONNX, CPU)
-    └── model/  the downloaded model (needs your HF_TOKEN), kept locally
+    └── model/   the downloaded model (needs your HF_TOKEN), kept locally
 ```
+
+## Features
+
+**Recording (runs in the browser)**
+- Modes: Screen, Camera, or Screen + Camera
+- Camera bubble: drag it anywhere (also with the arrow keys), 3 sizes, circle / rounded / square, mirror. Move or hide it *while recording*
+- Microphone (with a live level meter) and computer / tab sound, mixed together; the browser's built-in mic noise filter
+- Quality 720p / 1080p / 1440p at 30 or 60 fps; MP4 (when the browser supports it) or WebM
+- Countdown, pause / resume, auto-stop timer, and the timer shown in the tab title
+
+**While recording**
+- A sticky control bar: timer, pause, stop, mute mic, show / hide camera, privacy screen, keyboard shortcuts
+- **Scenes:** share more screens, windows or tabs and switch between them (Alt+1…9), like OBS
+- **Privacy screen** (Alt+B) to hide what you share, e.g. while typing a password
+- **Presenter tools:** pen, highlighter, **laser pointer** and **spotlight**. Clicks with the laser or spotlight show a ripple in the video, so viewers see where you clicked
+- Audio mixer with a level meter, volume and mute per input
+- Title banner, logo / watermark, all changeable live
+
+**After recording**
+- Preview, name it, pick a folder and tags, then save to the library or download
+- Every saved recording also gets a share-ready **MP4** (H.264 + AAC) that plays in Telegram, WhatsApp, on phones and in PowerPoint
+- Optional auto-save and automatic subtitles
+
+**Library**
+- **Folders and tags**, filter by either, sort by date, length, size or name
+- Search titles *and* what was said (subtitles)
+- **Share link:** every recording has a watch page (`/watch/<id>`) with the player, subtitles and a download button. Anyone who can reach your QuietCast server can open it
+- Trim (saved as a new copy; the original is kept), rename, download MP4 or the original file, delete
+
+> **About click effects.** A browser page cannot see your mouse clicks in other apps, so QuietCast can't
+> highlight those automatically. Instead, pick the laser pointer or spotlight and point and click on the
+> live preview: the pointer and the click ripples are drawn into the recording.
 
 ## Subtitles: speech to text (Khmer + English)
 
@@ -25,73 +56,22 @@ It handles Khmer, English and both mixed, with a start and end time for every wo
   `HF_TOKEN=hf_...`. `start.ps1` (or `python transcriber/download_model.py`) downloads the model into
   `transcriber/model/` once. `.env` and the model are git-ignored.
 - **Use it.**
-  - Turn on *Subtitles* in the record page's **Audio** tab, or tick *Make subtitles* when saving.
+  - Turn on *Make subtitles* in the record page's **Options** tab, or when saving.
   - Or press *Make subtitles* on any video in the library.
 - **What you get.**
-  - Subtitles on the video (toggle *Show on video*).
+  - Subtitles on the video (toggle *Show on video*), also on the share page.
   - A transcript where clicking a line jumps to that moment.
   - SRT / VTT / TXT downloads.
   - Library search also searches what was said.
-- **Clean audio first.** When noise removal is also on, the subtitles are made from the cleaned audio, which
-  is more accurate.
 - **Fast on CPU.** INT8 ONNX Runtime. About 10 s of speech takes about 2 s on a laptop.
 - **License (important).** The model is a *preview release* for **personal use, evaluation and research only**.
   Do not redistribute the weights or use them in commercial products without the author's written permission
   (`transcriber/model/LICENSE`). QuietCast's code is MIT, but that does not change the model's terms.
 
-## AI noise removal (NVIDIA RE-USE, CPU)
-
-[NVIDIA-NemotronLabs-RE-USE](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE) is a universal
-speech-enhancement model. It removes background noise, echo/reverb, clipping and poor-microphone sound.
-
-- **No GPU needed.** The model's Mamba layers normally need the CUDA-only `mamba_ssm` package.
-  `denoiser/mamba_cpu.py` re-implements that layer for the CPU with the same weight names, so NVIDIA's
-  checkpoint loads unchanged. The sequential "selective scan" runs in a fused, multi-threaded Numba kernel.
-- **Local model.** `denoiser/model/` holds everything (~39 MB). Nothing is downloaded at runtime.
-  Re-download with `python denoiser/download_model.py`.
-- **How it's used.** Turn on *Remove background noise (AI)* on the record page, or tick it when saving.
-  You can also press *Remove noise* on any video in the library. The backend extracts the audio, the
-  denoiser cleans it, and the clean audio is put back next to the original video (video is not re-encoded).
-  The original is kept, and you can switch between *Original* and *Noise removed* in the player.
-- **Speed/quality.** `SAMPLE_RATE` (default `16000`) sets the processing rate. Measured on an
-  Intel Core Ultra 7 155H laptop CPU:
-
-  | `SAMPLE_RATE` | Processing time per minute of audio |
-  |---|---|
-  | 16000 (default) | ~2.3 min |
-  | 48000 (full-band) | ~6.4 min |
-
-  Noise removal runs in the background, so you can keep recording while it works.
-- **Why not ONNX Runtime?** ONNX has no operator for Mamba's selective scan. Exporting it unrolls
-  thousands of time steps into a huge graph that runs slower, not faster. Instead, the scan is a fused
-  SIMD kernel (Numba) and the projections use PyTorch's oneDNN/MKL matmuls. Its output matches the
-  exact float32 computation to ~97 dB SNR. `python denoiser/mamba_cpu.py` runs the correctness self-test.
-- License: the model is under the OpenMDW-1.1 license (`denoiser/model/LICENSE`).
-
-## Features
-
-**Recording (runs in the browser)**
-- Modes: Screen, Camera, or Screen + Camera
-- Camera bubble: 4 corner positions, 3 sizes, circle / rounded / square, mirror. You can move or hide it *while recording*
-- Audio: choose a microphone (with a live level meter), noise suppression, and system/tab audio, mixed together
-- Quality 720p / 1080p / 1440p at 30 or 60 fps; WebM or MP4 (when the browser supports it)
-- Choose what to share: entire screen, a window, or a browser tab
-- Countdown (3/5/10 s), pause/resume, auto-stop timer, and the timer shown in the tab title
-- Stops automatically when you click the browser's "Stop sharing" button
-- Settings are remembered between visits
-
-**After recording**
-- Preview, rename, download to your computer, or upload to the library (with a progress bar)
-- Optional auto-save to the library
-
-**Library (backend)**
-- Grid of recordings with thumbnails, search, play, rename, delete, copy link
-- Convert WebM to MP4 (H.264/AAC) on the server for maximum compatibility
-
 ## Requirements
 
 - Node.js 20+ and Python 3.10+
-- [ffmpeg](https://ffmpeg.org/) on your PATH (optional; needed for thumbnails and MP4 conversion)
+- [ffmpeg](https://ffmpeg.org/) on your PATH (optional; needed for thumbnails, MP4, trimming and subtitles)
 - A desktop browser: Chrome or Edge recommended. Firefox works; Safari has limited screen/audio support.
 
 ## Run with Docker (easiest)
@@ -104,19 +84,18 @@ cp .env.example .env          # Windows: copy .env.example .env
 docker compose up --build -d
 ```
 
-Open **http://localhost:3300**. The first start builds the images (several minutes) and downloads both AI
-models into `denoiser/model/` and `transcriber/model/`. Later starts take seconds.
+Open **http://localhost:3300**. The first start builds the images (several minutes) and downloads the
+speech-to-text model into `transcriber/model/`. Later starts take seconds.
 
 | Container | Port | What it does |
 |---|---|---|
 | `frontend` | 3300 | The web app |
 | `backend` | 8300 | API, storage, ffmpeg |
-| `denoiser` | 8301 (local only) | AI noise removal (NVIDIA RE-USE, CPU) |
 | `transcriber` | 8302 (local only) | Subtitles (Sota ASR Khmer, CPU) |
 
 - **Your recordings** are kept in `backend/storage/` on your disk (change with `STORAGE_PATH`), so they
   survive `docker compose down` and image rebuilds.
-- **Models are mounted, not built into images.** That keeps images small, and the Khmer model's license
+- **The model is mounted, not built into the image.** That keeps the image small, and the Khmer model's license
   doesn't allow redistributing it.
 - **Useful commands:**
 
@@ -127,7 +106,7 @@ models into `denoiser/model/` and `transcriber/model/`. Later starts take second
   docker compose up --build -d         # rebuild after code changes
   ```
 
-- **Ports:** Docker uses 3300 / 8300 / 8301 / 8302 so it does not clash with other projects or the non-Docker setup. To change them, set `FRONTEND_PORT`, `BACKEND_PORT`, `PUBLIC_API_URL`, `CORS_ORIGINS`, `DENOISER_PORT` and `TRANSCRIBER_PORT` in `.env` and rebuild. If you
+- **Ports:** Docker uses 3300 / 8300 / 8302 so it does not clash with other projects or the non-Docker setup. To change them, set `FRONTEND_PORT`, `BACKEND_PORT`, `PUBLIC_API_URL`, `CORS_ORIGINS` and `TRANSCRIBER_PORT` in `.env` and rebuild. If you
   started QuietCast with `start.ps1`, close those windows first.
 - **On a server:** set `PUBLIC_API_URL` to the address browsers will use (e.g. `https://api.example.com`) and
   `CORS_ORIGINS` to the frontend address, then rebuild. Screen recording needs HTTPS.
@@ -142,18 +121,6 @@ python -m venv .venv
 .\.venv\Scripts\activate        # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
-```
-
-**AI denoiser** (http://localhost:8001/health), optional:
-
-```powershell
-cd denoiser
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu
-pip install -r requirements.txt
-python download_model.py          # only if denoiser/model is missing
-uvicorn app:app --port 8001
 ```
 
 **Speech to text** (http://localhost:8002/health), optional. Needs `HF_TOKEN` in `.env`:
@@ -175,7 +142,7 @@ npm install
 npm run dev
 ```
 
-On Windows you can instead run `start.ps1` from the project root, which sets everything up and opens all three servers.
+On Windows you can instead run `start.ps1` from the project root, which sets everything up and opens all the servers.
 
 ## Configuration
 
@@ -186,40 +153,35 @@ On Windows you can instead run `start.ps1` from the project root, which sets eve
 | backend env | `STORAGE_DIR` | `backend/storage` | Where videos, thumbnails and the SQLite DB live |
 | backend env | `MAX_UPLOAD_MB` | `4096` | Max upload size |
 | backend env | `FFMPEG_PATH` | auto-detected | Path to ffmpeg |
-| backend env | `DENOISER_URL` | `http://localhost:8001` | AI denoiser service (empty string disables it) |
 | backend env | `TRANSCRIBER_URL` | `http://localhost:8002` | Speech-to-text service (empty string disables it) |
 | `.env` (project root) | `HF_TOKEN` | – | Hugging Face token, used once to download the speech-to-text model |
-| denoiser env | `SAMPLE_RATE` | `16000` | Processing rate (8000–48000). Higher is better quality but slower |
-| denoiser env | `THREADS` | CPU cores − 1 | CPU threads |
-| denoiser env | `CHUNK_SECONDS` / `OVERLAP_SECONDS` | `8` / `0.5` | Chunking for long audio |
-| denoiser env | `MODEL_DIR` | `denoiser/model` | Where the model lives |
 
 ## API
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/health` | Status + whether ffmpeg is available |
-| GET | `/api/recordings?q=` | List / search recordings |
-| POST | `/api/recordings` | Upload (multipart: `file`, `title`, `duration_sec`, `mode`, `width`, `height`) |
+| GET | `/api/health` | Status, whether ffmpeg and the speech-to-text service are available |
+| GET | `/api/recordings?q=&folder=&tag=&sort=` | List / search / filter recordings. `folder=` (empty) means "not in a folder"; `sort` is `newest`, `oldest`, `longest`, `largest` or `title` |
+| GET | `/api/library` | Folders and tags in use, with counts |
+| POST | `/api/recordings` | Upload (multipart: `file`, `title`, `duration_sec`, `mode`, `width`, `height`, `folder`, `tags` comma-separated, `transcribe`) |
 | GET | `/api/recordings/{id}` | Metadata |
-| PATCH | `/api/recordings/{id}` | Rename `{ "title": "..." }` |
+| PATCH | `/api/recordings/{id}` | Change any of `{ "title": "...", "folder": "...", "tags": ["..."] }` |
 | DELETE | `/api/recordings/{id}` | Delete recording and its files |
 | GET | `/api/recordings/{id}/file?format=original\|mp4&download=true` | Stream (supports Range) or download |
 | GET | `/api/recordings/{id}/thumbnail` | JPEG thumbnail |
-| POST | `/api/recordings/{id}/convert` | Start MP4 conversion in the background (uses the clean audio if available) |
-| POST | `/api/recordings/{id}/denoise` | Start AI noise removal in the background |
+| POST | `/api/recordings/{id}/convert` | Make the share-ready MP4 again (normally automatic) |
+| POST | `/api/recordings/{id}/trim` | Save `{ "start": s, "end": s }` as a new MP4 recording |
 | POST | `/api/recordings/{id}/transcribe` | Start speech to text (subtitles) in the background |
 | GET | `/api/recordings/{id}/captions?format=vtt\|srt\|txt&download=true` | Subtitles / transcript file |
 | GET | `/api/recordings/{id}/transcript` | Transcript JSON: text, caption lines and word timings |
-
-Upload also accepts `denoise=true` and `transcribe=true` to start those jobs right away (with both, the
-subtitles are made from the cleaned audio). `/file?format=denoised` serves the clean version, and `?q=`
-searches titles and transcripts.
 
 ## Notes
 
 - Browsers only allow screen/camera capture on **localhost or HTTPS**. To deploy, serve both apps over HTTPS
   and set `NEXT_PUBLIC_API_URL` and `CORS_ORIGINS` to match.
-- The API has **no authentication** yet. Add it before exposing the backend to the internet.
+- The API has **no authentication** yet, and share links work for anyone who can reach the server. Add
+  authentication before exposing it to the internet.
 - Full *system* audio capture is only available in Chrome/Edge on Windows and ChromeOS. Elsewhere you can
   share a browser tab's audio.
+- Upgrading from a version with AI noise removal: old recordings keep working. Their noise-removed copies
+  are no longer shown, and are deleted from disk when you delete the recording.

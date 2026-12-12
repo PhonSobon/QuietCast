@@ -1,8 +1,16 @@
 @import "tailwindcss";
 
 @theme {
-  --color-brand: #ef4444;
-  --color-brand-dark: #dc2626;
+  --color-brand: #f04438;
+  --color-brand-dark: #d92d20;
+  --color-ink: #0b0c10;
+  --color-surface: #12141a;
+  --color-surface-2: #191c24;
+  --color-line: rgb(255 255 255 / 0.08);
+  --color-muted: #9aa1ad;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Khmer", "Khmer OS Siemreap",
+    "Leelawadee UI", "Khmer UI", sans-serif;
+  --font-khmer: "Noto Sans Khmer", "Khmer OS Siemreap", "Leelawadee UI", "Khmer UI", system-ui, sans-serif;
 }
 
 :root {
@@ -10,51 +18,95 @@
 }
 
 body {
-  background: #0b0d12;
-  color: #e5e7eb;
+  background: var(--color-ink);
+  color: #e7e9ee;
+  font-family: var(--font-sans);
+}
+
+/* Khmer interface: Khmer fonts first and a little more line height for stacked vowels */
+html[lang="km"] body {
+  font-family: var(--font-khmer);
+  line-height: 1.6;
 }
 
 /* Khmer text: transcript lines and on-video subtitles */
 .khmer,
 video::cue {
-  font-family: "Noto Sans Khmer", "Khmer OS Siemreap", "Leelawadee UI", "Khmer UI", system-ui, sans-serif;
+  font-family: var(--font-khmer);
 }
 video::cue {
   background: rgba(0, 0, 0, 0.75);
   line-height: 1.5;
 }
 
-.card {
-  @apply rounded-2xl border border-white/10 bg-white/[0.03];
+/* Visible keyboard focus everywhere, invisible for mouse clicks */
+:focus-visible {
+  outline: 2px solid rgb(240 68 56 / 0.75);
+  outline-offset: 2px;
 }
 
-.label {
-  @apply mb-1.5 block text-xs font-medium uppercase tracking-wide text-gray-400;
+/* In the components layer, so utility classes (pl-9, w-auto, py-1.5…) can override these */
+@layer components {
+  .card {
+    @apply rounded-2xl border border-line bg-surface;
+  }
+
+  .label {
+    @apply mb-1.5 block text-xs font-medium text-muted;
+  }
+
+  .select {
+    @apply w-full rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-gray-100 outline-none transition placeholder:text-gray-500 focus:border-white/30 disabled:opacity-50;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium whitespace-nowrap transition select-none disabled:cursor-not-allowed disabled:opacity-45;
+  }
+  .btn-primary {
+    @apply bg-brand text-white shadow-sm shadow-brand/20 hover:bg-brand-dark;
+  }
+  .btn-secondary {
+    @apply border border-line bg-white/[0.06] text-gray-100 hover:bg-white/[0.11];
+  }
+  .btn-ghost {
+    @apply text-gray-300 hover:bg-white/[0.06] hover:text-white;
+  }
+  .btn-danger {
+    @apply text-red-300 hover:bg-red-500/10 hover:text-red-200;
+  }
+  .btn-icon {
+    @apply h-9 w-9 px-0;
+  }
+
+  .seg {
+    @apply flex rounded-lg border border-line bg-surface-2 p-0.5;
+  }
+  .seg button {
+    @apply flex flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-muted transition hover:text-gray-200;
+  }
+  .seg button[data-active="true"] {
+    @apply bg-white/[0.12] text-white shadow-sm;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full bg-white/[0.07] px-2 py-0.5 text-xs text-gray-300;
+  }
+
+  kbd {
+    @apply rounded border border-line bg-white/[0.06] px-1.5 py-px font-mono text-[11px] text-gray-300;
+  }
 }
 
-.select {
-  @apply w-full rounded-lg border border-white/10 bg-[#141821] px-3 py-2 text-sm text-gray-100 outline-none focus:border-brand;
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
-
-.btn {
-  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50;
-}
-.btn-primary {
-  @apply bg-brand text-white hover:bg-brand-dark;
-}
-.btn-secondary {
-  @apply border border-white/10 bg-white/5 text-gray-100 hover:bg-white/10;
-}
-.btn-ghost {
-  @apply text-gray-300 hover:bg-white/5;
-}
-
-.seg {
-  @apply flex rounded-lg border border-white/10 bg-[#141821] p-1;
-}
-.seg button {
-  @apply flex-1 rounded-md px-2 py-1.5 text-xs font-medium text-gray-400 transition;
-}
-.seg button[data-active="true"] {
-  @apply bg-white/10 text-white;
+.animate-pop {
+  animation: pop-in 0.16s ease-out;
 }

@@ -2,47 +2,70 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import LiveVideo from "./LiveVideo";
-import { AudioMixer, DEFAULT_MIXER, DrawToolbar, type MixerState, PEN_COLORS, ScenesPanel } from "./LiveControls";
+import { AudioMixer, DEFAULT_MIXER, type MixerState, PEN_COLORS, PresenterToolbar, ScenesPanel } from "./LiveControls";
 import MicMeter from "./MicMeter";
 import ReviewPanel, { type ReviewResult } from "./ReviewPanel";
 import {
   CameraIcon,
   CaptionsIcon,
   EyeOffIcon,
-  TypeIcon,
+  KeyboardIcon,
+  MicIcon,
   MonitorIcon,
   MoveIcon,
+  MuteIcon,
   PauseIcon,
   PlayIcon,
-  SparklesIcon,
+  SpeakerIcon,
   StatusDot,
   StopIcon,
+  TypeIcon,
 } from "./icons";
-import { Field, Row, Segmented, Tabs, Toggle } from "./ui";
+import { Alert, Field, Group, Row, Segmented, Spinner, Tabs, Toggle } from "./ui";
 import { type Health, health } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
+import { type TFunction, useT } from "@/lib/i18n";
 import {
+  BRB_SCENE,
   type FormatOption,
   type Mode,
   OVERLAY_SIZE,
   type OverlayOptions,
-  BRB_SCENE,
   type PenTool,
   RecordingSession,
   type SceneInfo,
-  overlayAspect,
-  describeMediaError,
   getSupportedFormats,
+  isPointerTool,
   isRecordingSupported,
   isScreenCaptureSupported,
+  overlayAspect,
 } from "@/lib/recorder";
 import { type Settings, useSettings } from "@/lib/settings";
 
 type Phase = "setup" | "preparing" | "countdown" | "recording" | "paused" | "review";
 
-type Tab = "video" | "camera" | "audio" | "overlays" | "more";
+type Tab = "video" | "camera" | "overlays" | "options";
+
+/** getUserMedia / getDisplayMedia errors in the interface language. */
+function mediaError(err: unknown, t: TFunction): string {
+  if (err instanceof DOMException) {
+    const key = (
+      {
+        NotAllowedError: "err.denied",
+        NotFoundError: "err.notFound",
+        NotReadableError: "err.inUse",
+        OverconstrainedError: "err.overconstrained",
+        NotSupportedError: "err.unsupported",
+      } as const
+    )[err.name as "NotAllowedError"];
+    if (key) return t(key);
+    return err.message || err.name;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
 
 export default function Recorder() {
+  const t = useT();
   const { settings, update, updateOverlay, updateDecorations } = useSettings();
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -60,7 +83,6 @@ export default function Recorder() {
   const [elapsedMs, setElapsedMs] = useState(0);
   const [result, setResult] = useState<ReviewResult | null>(null);
   const [saved, setSaved] = useState(false);
-  const [denoiser, setDenoiser] = useState<Health["denoiser"] | null>(null);
   const [transcriber, setTranscriber] = useState<Health["transcriber"] | null>(null);
   const [liveAspect, setLiveAspect] = useState(16 / 9);
   const [tab, setTab] = useState<Tab>("video");
@@ -88,17 +110,11 @@ export default function Recorder() {
     if (!screen && settingsRef.current.mode !== "camera") update({ mode: "camera" });
   }, [update]);
 
-  // Is the AI noise-removal (RE-USE) service available on the backend?
+  // Is the speech-to-text service available on the backend?
   useEffect(() => {
     health()
-      .then((h) => {
-        setDenoiser(h.denoiser);
-        setTranscriber(h.transcriber);
-      })
-      .catch(() => {
-        setDenoiser({ available: false, device: null, error: "Backend not reachable" });
-        setTranscriber({ available: false, languages: null, error: "Backend not reachable" });
-      });
+      .then((h) => setTranscriber(h.transcriber))
+      .catch(() => setTranscriber({ available: false, languages: null, error: null }));
   }, []);
 
   // Fall back to an available container if the saved one isn't supported
@@ -123,6 +139,8 @@ export default function Recorder() {
   }, [refreshDevices]);
 
   // ---- setup previews (camera + mic level) ----
+  const tRef = useRef(t);
+  tRef.current = t;
   useEffect(() => {
     if (phase !== "setup" || !usesCamera || !support.recording) return;
     let stream: MediaStream | null = null;
@@ -133,7 +151,7 @@ export default function Recorder() {
         video: { deviceId: id ? { exact: id } : undefined, width: { ideal: 1280 }, height: { ideal: 720 } },
       })
       .then((s) => {
-        if (cancelled) return s.getTracks().forEach((t) => t.stop());
+        if (cancelled) return s.getTracks().forEach((tr) => tr.stop());
         stream = s;
         setCamPreview(s);
         refreshDevices();
@@ -141,11 +159,11 @@ export default function Recorder() {
       .catch((e) => {
         if (cancelled) return;
         if (id && (e as DOMException).name === "OverconstrainedError") update({ cameraDeviceId: "" });
-        else setError(`Camera: ${describeMediaError(e)}`);
+        else setError(`${tRef.current("src.camera")}: ${mediaError(e, tRef.current)}`);
       });
     return () => {
       cancelled = true;
-      stream?.getTracks().forEach((t) => t.stop());
+      stream?.getTracks().forEach((tr) => tr.stop());
       setCamPreview(null);
     };
   }, [phase, usesCamera, settings.cameraDeviceId, support.recording, refreshDevices, update]);
@@ -158,7 +176,7 @@ export default function Recorder() {
     navigator.mediaDevices
       .getUserMedia({ audio: { deviceId: id ? { exact: id } : undefined } })
       .then((s) => {
-        if (cancelled) return s.getTracks().forEach((t) => t.stop());
+        if (cancelled) return s.getTracks().forEach((tr) => tr.stop());
         stream = s;
         setMicPreview(s);
         refreshDevices();
@@ -166,11 +184,11 @@ export default function Recorder() {
       .catch((e) => {
         if (cancelled) return;
         if (id && (e as DOMException).name === "OverconstrainedError") update({ micDeviceId: "" });
-        else setError(`Microphone: ${describeMediaError(e)}`);
+        else setError(`${tRef.current("src.mic")}: ${mediaError(e, tRef.current)}`);
       });
     return () => {
       cancelled = true;
-      stream?.getTracks().forEach((t) => t.stop());
+      stream?.getTracks().forEach((tr) => tr.stop());
       setMicPreview(null);
     };
   }, [phase, settings.mic, settings.micDeviceId, support.recording, refreshDevices, update]);
@@ -192,7 +210,7 @@ export default function Recorder() {
       setSaved(false);
       setPhase("review");
     } catch (e) {
-      setError(describeMediaError(e));
+      setError(mediaError(e, tRef.current));
       setPhase("setup");
     } finally {
       sessionRef.current = null;
@@ -214,7 +232,7 @@ export default function Recorder() {
       s.cancel();
       sessionRef.current = null;
       setLiveStream(null);
-      setError(describeMediaError(e));
+      setError(mediaError(e, tRef.current));
       setPhase("setup");
     }
   }, []);
@@ -256,7 +274,10 @@ export default function Recorder() {
       setLiveStream(out);
     } catch (e) {
       sessionRef.current = null;
-      setError(describeMediaError(e));
+      // closing the browser's screen picker is a choice, not an error
+      if (!(e instanceof DOMException && e.name === "NotAllowedError" && st.mode !== "camera")) {
+        setError(mediaError(e, tRef.current));
+      }
       setPhase("setup");
       return;
     }
@@ -275,8 +296,8 @@ export default function Recorder() {
       begin();
       return;
     }
-    const t = setTimeout(() => setCountdown((c) => c - 1), 1000);
-    return () => clearTimeout(t);
+    const id = setTimeout(() => setCountdown((c) => c - 1), 1000);
+    return () => clearTimeout(id);
   }, [phase, countdown, begin]);
 
   // elapsed timer + auto-stop
@@ -316,6 +337,11 @@ export default function Recorder() {
     sessionRef.current?.setAutoFade(autoFade);
   }, [autoFade]);
 
+  // hide the laser / spotlight when another tool is picked
+  useEffect(() => {
+    if (!isPointerTool(penTool)) sessionRef.current?.movePointer(null, "");
+  }, [penTool]);
+
   useEffect(() => {
     if (activeScene && activeScene !== BRB_SCENE) lastSceneRef.current = activeScene;
   }, [activeScene]);
@@ -336,7 +362,7 @@ export default function Recorder() {
     try {
       updateDecorations({ logo: { src: await resizeImage(file, 400), enabled: true } });
     } catch {
-      setError("That image could not be read. Try a PNG or JPG.");
+      setError(t("err.image"));
     }
   };
 
@@ -350,7 +376,7 @@ export default function Recorder() {
       await s.addScreen();
     } catch (e) {
       // closing the browser's picker is not an error
-      if (!(e instanceof DOMException && e.name === "NotAllowedError")) setError(describeMediaError(e));
+      if (!(e instanceof DOMException && e.name === "NotAllowedError")) setError(mediaError(e, t));
     } finally {
       setAddingScreen(false);
     }
@@ -359,8 +385,8 @@ export default function Recorder() {
   // tab title shows the timer (handy when recording another window)
   useEffect(() => {
     const base = "QuietCast";
-    if (phase === "recording") document.title = `Recording ${formatDuration(elapsedMs / 1000)}`;
-    else if (phase === "paused") document.title = `Paused ${formatDuration(elapsedMs / 1000)}`;
+    if (phase === "recording") document.title = `● ${formatDuration(elapsedMs / 1000)} · ${base}`;
+    else if (phase === "paused") document.title = `❚❚ ${formatDuration(elapsedMs / 1000)} · ${base}`;
     else document.title = base;
     return () => {
       document.title = base;
@@ -393,6 +419,8 @@ export default function Recorder() {
     }
   };
 
+  const toggleTool = (tool: PenTool) => setPenTool((cur) => (cur === tool ? null : tool));
+
   // OBS-style hotkeys while recording (work when this window has focus)
   const hotkeys = useRef({ scenes, togglePause, mode: settings.mode, toggleBrb });
   hotkeys.current = { scenes, togglePause, mode: settings.mode, toggleBrb };
@@ -418,9 +446,13 @@ export default function Recorder() {
       } else if (e.code === "KeyB") {
         h.toggleBrb();
       } else if (e.code === "KeyD") {
-        setPenTool((t) => (t === "pen" ? null : "pen"));
+        setPenTool((x) => (x === "pen" ? null : "pen"));
       } else if (e.code === "KeyH") {
-        setPenTool((t) => (t === "highlighter" ? null : "highlighter"));
+        setPenTool((x) => (x === "highlighter" ? null : "highlighter"));
+      } else if (e.code === "KeyL") {
+        setPenTool((x) => (x === "laser" ? null : "laser"));
+      } else if (e.code === "KeyS") {
+        setPenTool((x) => (x === "spotlight" ? null : "spotlight"));
       } else if (e.code === "KeyX") {
         sessionRef.current?.clearStrokes();
       } else {
@@ -441,12 +473,9 @@ export default function Recorder() {
   // ---- render ----
   if (!support.recording) {
     return (
-      <div className="card p-8 text-center">
-        <h2 className="text-lg font-semibold">Recording isn&apos;t supported in this browser</h2>
-        <p className="mt-2 text-sm text-gray-400">
-          Please use a recent version of Chrome, Edge, Firefox or Safari on a desktop computer, and make sure the page is
-          served from <code>localhost</code> or over HTTPS.
-        </p>
+      <div className="card mx-auto mt-10 max-w-lg p-8 text-center">
+        <h2 className="text-lg font-semibold">{t("unsupported.title")}</h2>
+        <p className="mt-2 text-sm text-muted">{t("unsupported.body")}</p>
       </div>
     );
   }
@@ -456,8 +485,6 @@ export default function Recorder() {
       <ReviewPanel
         result={result}
         autoUpload={settings.autoUpload}
-        aiDenoise={settings.aiDenoise && !!denoiser?.available}
-        denoiserAvailable={!!denoiser?.available}
         autoTranscribe={settings.autoTranscribe && !!transcriber?.available}
         transcriberAvailable={!!transcriber?.available}
         onSaved={() => setSaved(true)}
@@ -466,590 +493,768 @@ export default function Recorder() {
     );
   }
 
-  const active = phase === "recording" || phase === "paused";
+  const live = phase === "recording" || phase === "paused";
   const busy = phase !== "setup";
-  const currentTab: Tab = tab === "camera" && !usesCamera ? "video" : tab;
+  // while recording only the settings that apply live are shown
+  const tabs: { id: Tab; label: string; badge?: boolean }[] = busy
+    ? [
+        ...(settings.mode === "screen_camera" ? [{ id: "camera" as Tab, label: t("tab.camera") }] : []),
+        { id: "overlays", label: t("tab.overlays") },
+      ]
+    : [
+        { id: "video", label: t("tab.video") },
+        ...(usesCamera ? [{ id: "camera" as Tab, label: t("tab.camera") }] : []),
+        {
+          id: "overlays",
+          label: t("tab.overlays"),
+          badge: settings.decorations.title.enabled || settings.decorations.logo.enabled,
+        },
+        { id: "options", label: t("tab.options"), badge: settings.autoTranscribe && !!transcriber?.available },
+      ];
+  const currentTab: Tab = tabs.some((x) => x.id === tab) ? tab : tabs[0].id;
 
   return (
-    <div className="grid gap-5 lg:grid-cols-[1fr_340px]">
-      {/* Left: mode, preview, controls */}
-      <div className="min-w-0 space-y-4">
-        <ModePicker
-          value={settings.mode}
-          disabled={busy}
-          screenSupported={support.screen}
-          onChange={(mode) => update({ mode })}
-        />
+    <div className="space-y-5">
+      {!busy && (
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">{t("rec.title")}</h1>
+            <p className="text-sm text-muted">{t("rec.subtitle")}</p>
+          </div>
+        </div>
+      )}
 
-        <Stage
+      {(live || phase === "countdown") && (
+        <LiveBar
           phase={phase}
-          settings={settings}
-          camPreview={camPreview}
-          liveStream={liveStream}
-          aspect={liveStream ? liveAspect : 16 / 9}
+          elapsedMs={elapsedMs}
+          limitMin={settings.autoStopMin}
           countdown={countdown}
-          onMoveCamera={(x, y) => updateOverlay({ x, y })}
-          pen={
-            penTool && liveStream
-              ? {
-                  begin: (x, y) => sessionRef.current?.beginStroke(penTool, penColor, x, y),
-                  move: (x, y) => sessionRef.current?.extendStroke(x, y),
-                  end: () => sessionRef.current?.endStroke(),
-                }
-              : null
-          }
+          micMuted={mixer.micMuted}
+          hasMic={settings.mic}
+          bubble={settings.mode === "screen_camera" ? settings.overlay.visible : null}
+          brb={activeScene === BRB_SCENE}
+          onPause={togglePause}
+          onStop={() => void finish()}
+          onMute={() => setMixer((m) => ({ ...m, micMuted: !m.micMuted }))}
+          onBubble={() => updateOverlay({ visible: !settings.overlay.visible })}
+          onBrb={toggleBrb}
         />
+      )}
 
-        {error && (
-          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-            {error}
-          </div>
-        )}
+      {error && (
+        <Alert onClose={() => setError(null)}>{error}</Alert>
+      )}
 
-        {phase === "setup" && (
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              className="btn btn-primary px-6 py-3 text-base"
-              onClick={startRecording}
-              disabled={!formats.length}
-            >
-              <span className="h-3 w-3 rounded-full bg-white" />
-              Start recording
-            </button>
-            <p className="text-sm text-gray-400">
-              {usesScreen
-                ? "Choose a screen, window or tab to share. While recording you can add more and switch between them."
-                : "Recording from your camera."}
-            </p>
-          </div>
-        )}
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_360px]">
+        {/* Left: preview and controls */}
+        <div className="min-w-0 space-y-4">
+          {!busy && (
+            <ModePicker
+              value={settings.mode}
+              disabled={busy}
+              screenSupported={support.screen}
+              onChange={(mode) => update({ mode })}
+            />
+          )}
 
-        {phase === "preparing" && <p className="text-sm text-gray-400">Waiting for permission…</p>}
+          <Stage
+            phase={phase}
+            settings={settings}
+            camPreview={camPreview}
+            liveStream={liveStream}
+            aspect={liveStream ? liveAspect : 16 / 9}
+            countdown={countdown}
+            onMoveCamera={(x, y) => updateOverlay({ x, y })}
+            pen={
+              penTool && liveStream
+                ? {
+                    tool: penTool,
+                    begin: (x, y) => sessionRef.current?.beginStroke(penTool, penColor, x, y),
+                    move: (x, y) => sessionRef.current?.extendStroke(x, y),
+                    end: () => sessionRef.current?.endStroke(),
+                    hover: (x, y) => isPointerTool(penTool) && sessionRef.current?.movePointer(penTool, penColor, x, y),
+                    leave: () => sessionRef.current?.movePointer(null, ""),
+                    click: (x, y) => sessionRef.current?.clickRipple(x, y, penColor),
+                  }
+                : null
+            }
+          />
 
-        {phase === "countdown" && (
-          <div className="flex items-center gap-3">
-            <button className="btn btn-secondary" onClick={() => void finish()}>
-              Cancel
-            </button>
-            <p className="text-sm text-gray-400">Recording starts in {countdown}…</p>
-          </div>
-        )}
+          {phase === "setup" && (
+            <SourceDock
+              settings={settings}
+              usesCamera={usesCamera}
+              usesScreen={usesScreen}
+              cams={cams}
+              mics={mics}
+              micPreview={micPreview}
+              canStart={formats.length > 0}
+              onUpdate={update}
+              onStart={startRecording}
+            />
+          )}
 
-        {active && (
-          <div className="card flex flex-wrap items-center gap-3 p-3">
-            <div className="flex items-center gap-2 px-2 font-mono text-lg tabular-nums">
-              <span
-                className={`h-3 w-3 rounded-full ${phase === "recording" ? "animate-pulse bg-brand" : "bg-yellow-400"}`}
-              />
-              {formatDuration(elapsedMs / 1000)}
-              {settings.autoStopMin > 0 && (
-                <span className="text-xs text-gray-500">/ {formatDuration(settings.autoStopMin * 60)}</span>
-              )}
+          {phase === "preparing" && (
+            <div className="card flex items-center gap-3 p-4 text-sm text-gray-300">
+              <Spinner /> {usesScreen ? t("rec.preparingScreen") : t("rec.preparing")}
             </div>
-            <button className="btn btn-secondary" onClick={togglePause}>
-              {phase === "paused" ? (
-                <>
-                  <PlayIcon /> Resume
-                </>
-              ) : (
-                <>
-                  <PauseIcon /> Pause
-                </>
-              )}
-            </button>
-            <button className="btn btn-primary" onClick={() => void finish()}>
-              <StopIcon /> Stop
-            </button>
-            {settings.mode === "screen_camera" && (
-              <button
-                className="btn btn-ghost ml-auto"
-                title="Alt+C"
-                onClick={() => updateOverlay({ visible: !settings.overlay.visible })}
-              >
-                {settings.overlay.visible ? "Hide camera bubble" : "Show camera bubble"}
-              </button>
+          )}
+
+          {live && (
+            <PresenterToolbar
+              tool={penTool}
+              color={penColor}
+              autoFade={autoFade}
+              onTool={(x) => (x ? toggleTool(x) : setPenTool(null))}
+              onColor={(c) => {
+                setPenColor(c);
+                if (!penTool) setPenTool("pen");
+              }}
+              onAutoFade={setAutoFade}
+              onUndo={() => sessionRef.current?.undoStroke()}
+              onClear={() => sessionRef.current?.clearStrokes()}
+            />
+          )}
+
+          {(live || phase === "countdown") && scenes.length > 0 && (
+            <ScenesPanel
+              scenes={scenes}
+              active={activeScene}
+              mirrorCamera={settings.overlay.mirror}
+              adding={addingScreen}
+              brbActive={activeScene === BRB_SCENE}
+              brbText={settings.decorations.brbText}
+              onSelect={selectScene}
+              onAdd={() => void addScreen()}
+              onRemove={(id) => sessionRef.current?.removeScreen(id)}
+              onToggleBrb={toggleBrb}
+            />
+          )}
+        </div>
+
+        {/* Right: mixer while recording, then compact tabbed settings */}
+        <div className="space-y-4">
+          {(live || phase === "countdown") && (
+            <AudioMixer getLevels={getLevels} value={mixer} onChange={(patch) => setMixer((m) => ({ ...m, ...patch }))} />
+          )}
+
+          <aside className="card h-fit overflow-hidden">
+            {busy && (
+              <p className="border-b border-line px-4 py-2.5 text-xs text-muted">{t("settings.liveNote")}</p>
             )}
-          </div>
-        )}
+            <Tabs value={currentTab} onChange={setTab} tabs={tabs} />
 
-        {active && (
-          <DrawToolbar
-            tool={penTool}
-            color={penColor}
-            autoFade={autoFade}
-            onTool={setPenTool}
-            onColor={(c) => {
-              setPenColor(c);
-              if (!penTool) setPenTool("pen");
-            }}
-            onAutoFade={setAutoFade}
-            onUndo={() => sessionRef.current?.undoStroke()}
-            onClear={() => sessionRef.current?.clearStrokes()}
-          />
-        )}
-
-        {(active || phase === "countdown") && scenes.length > 0 && (
-          <ScenesPanel
-            scenes={scenes}
-            active={activeScene}
-            mirrorCamera={settings.overlay.mirror}
-            adding={addingScreen}
-            brbActive={activeScene === BRB_SCENE}
-            brbText={settings.decorations.brbText}
-            onSelect={selectScene}
-            onAdd={() => void addScreen()}
-            onRemove={(id) => sessionRef.current?.removeScreen(id)}
-            onToggleBrb={toggleBrb}
-          />
-        )}
-
-        {(active || phase === "countdown") && (
-          <AudioMixer getLevels={getLevels} value={mixer} onChange={(patch) => setMixer((m) => ({ ...m, ...patch }))} />
-        )}
-
-        {active && (
-          <p className="px-1 text-xs text-gray-500">
-            Hotkeys (while this window is focused): <kbd className="font-mono">Alt+1…9</kbd> switch scene ·{" "}
-            <kbd className="font-mono">Alt+P</kbd> pause · <kbd className="font-mono">Alt+M</kbd> mute mic ·{" "}
-            <kbd className="font-mono">Alt+B</kbd> privacy screen · <kbd className="font-mono">Alt+D</kbd> pen ·{" "}
-            <kbd className="font-mono">Alt+H</kbd> highlighter · <kbd className="font-mono">Alt+X</kbd> clear drawings
-            {settings.mode === "screen_camera" && (
-              <>
-                {" "}· <kbd className="font-mono">Alt+C</kbd> camera bubble
-              </>
-            )}
-          </p>
-        )}
-      </div>
-
-      {/* Right: compact tabbed settings */}
-      <aside className="card h-fit overflow-hidden">
-        <Tabs
-          value={currentTab}
-          onChange={setTab}
-          tabs={[
-            { id: "video", label: "Video" },
-            ...(usesCamera ? [{ id: "camera" as Tab, label: "Camera" }] : []),
-            {
-              id: "audio",
-              label: "Audio",
-              badge: (settings.aiDenoise && !!denoiser?.available) || (settings.autoTranscribe && !!transcriber?.available),
-            },
-            { id: "overlays", label: "Overlays", badge: settings.decorations.title.enabled || settings.decorations.logo.enabled },
-            { id: "more", label: "More" },
-          ]}
-        />
-
-        <div className="space-y-3.5 p-4">
-          {currentTab === "video" && (
-            <>
-              <Row label="Quality">
-                <select
-                  className="select"
-                  disabled={busy}
-                  value={settings.resolution}
-                  onChange={(e) => update({ resolution: e.target.value as Settings["resolution"] })}
-                >
-                  <option value="720p">720p HD</option>
-                  <option value="1080p">1080p Full HD</option>
-                  <option value="1440p">1440p 2K</option>
-                </select>
-              </Row>
-              <Row label="Frame rate">
-                <Segmented
-                  value={settings.fps}
-                  disabled={busy}
-                  onChange={(fps) => update({ fps })}
-                  options={[
-                    { value: 30, label: "30 fps" },
-                    { value: 60, label: "60 fps" },
-                  ]}
-                />
-              </Row>
-              {usesScreen && (
-                <Row label="Share">
-                  <select
-                    className="select"
-                    disabled={busy}
-                    value={settings.displaySurface}
-                    onChange={(e) => update({ displaySurface: e.target.value as Settings["displaySurface"] })}
-                  >
-                    <option value="any">Let me choose</option>
-                    <option value="monitor">Entire screen</option>
-                    <option value="window">A window</option>
-                    <option value="browser">A browser tab</option>
-                  </select>
-                </Row>
-              )}
-              <Row label="Format">
-                <select
-                  className="select"
-                  disabled={busy || formats.length < 2}
-                  value={settings.format}
-                  onChange={(e) => update({ format: e.target.value as Settings["format"] })}
-                >
-                  {formats.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-              </Row>
-            </>
-          )}
-
-          {currentTab === "camera" && usesCamera && (
-            <>
-              <Row label="Device">
-                <select
-                  className="select"
-                  disabled={busy}
-                  value={settings.cameraDeviceId}
-                  onChange={(e) => update({ cameraDeviceId: e.target.value })}
-                >
-                  <option value="">Default camera</option>
-                  {cams.map((d, i) => (
-                    <option key={d.deviceId} value={d.deviceId}>
-                      {d.label || `Camera ${i + 1}`}
-                    </option>
-                  ))}
-                </select>
-              </Row>
-              {settings.mode === "screen_camera" && (
+            <div className="space-y-4 p-4">
+              {currentTab === "video" && (
                 <>
-                  <Row label="Size">
-                    <Segmented
-                      value={settings.overlay.size}
-                      onChange={(size) => updateOverlay({ size })}
-                      options={[
-                        { value: "small", label: "S" },
-                        { value: "medium", label: "M" },
-                        { value: "large", label: "L" },
-                      ]}
-                    />
-                  </Row>
-                  <Row label="Shape">
-                    <Segmented
-                      value={settings.overlay.shape}
-                      onChange={(shape) => updateOverlay({ shape })}
-                      options={[
-                        { value: "circle", label: "Circle" },
-                        { value: "rounded", label: "Round" },
-                        { value: "square", label: "Square" },
-                      ]}
-                    />
-                  </Row>
-                  <Toggle
-                    label="Show camera"
-                    checked={settings.overlay.visible}
-                    onChange={(visible) => updateOverlay({ visible })}
-                  />
-                </>
-              )}
-              <Toggle
-                label="Mirror"
-                checked={settings.overlay.mirror}
-                onChange={(mirror) => updateOverlay({ mirror })}
-              />
-              {settings.mode === "screen_camera" && (
-                <p className="flex items-center gap-2 rounded-lg bg-white/[0.04] px-3 py-2 text-xs text-gray-400">
-                  <MoveIcon className="h-3.5 w-3.5" /> Drag the camera on the preview to place it anywhere, even while recording.
-                </p>
-              )}
-            </>
-          )}
-
-          {currentTab === "audio" && (
-            <>
-              <Toggle label="Microphone" checked={settings.mic} disabled={busy} onChange={(mic) => update({ mic })} />
-              {settings.mic && (
-                <div className="space-y-2">
-                  <select
-                    className="select"
-                    disabled={busy}
-                    value={settings.micDeviceId}
-                    onChange={(e) => update({ micDeviceId: e.target.value })}
-                  >
-                    <option value="">Default microphone</option>
-                    {mics.map((d, i) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label || `Microphone ${i + 1}`}
-                      </option>
-                    ))}
-                  </select>
-                  {phase === "setup" && <MicMeter stream={micPreview} />}
-                  <Toggle
-                    label="Noise suppression"
-                    checked={settings.noiseSuppression}
-                    disabled={busy}
-                    onChange={(noiseSuppression) => update({ noiseSuppression })}
-                  />
-                </div>
-              )}
-              {usesScreen && (
-                <Toggle
-                  label="System / tab audio"
-                  hint='Tick "Share audio" in the browser picker.'
-                  checked={settings.systemAudio}
-                  disabled={busy}
-                  onChange={(systemAudio) => update({ systemAudio })}
-                />
-              )}
-              <div className="space-y-1.5 border-t border-white/10 pt-3">
-                <Toggle
-                  label="AI noise removal"
-                  icon={<SparklesIcon />}
-                  hint="NVIDIA RE-USE cleans the sound after saving."
-                  checked={settings.aiDenoise}
-                  disabled={!denoiser?.available}
-                  onChange={(aiDenoise) => update({ aiDenoise })}
-                />
-                <p className={`flex items-center gap-1.5 text-xs ${denoiser?.available ? "text-emerald-400" : "text-amber-300/80"}`}>
-                  {denoiser !== null && <StatusDot on={denoiser.available} />}
-                  {denoiser === null
-                    ? "Checking AI service…"
-                    : denoiser.available
-                      ? `Ready${denoiser.device ? ` on ${denoiser.device}` : ""}`
-                      : `Unavailable: ${denoiser.error ?? "unknown error"}`}
-                </p>
-              </div>
-              <div className="space-y-1.5 border-t border-white/10 pt-3">
-                <Toggle
-                  label="Subtitles (speech to text)"
-                  icon={<CaptionsIcon />}
-                  hint="Khmer, English or both. Made after saving; searchable in the library."
-                  checked={settings.autoTranscribe}
-                  disabled={!transcriber?.available}
-                  onChange={(autoTranscribe) => update({ autoTranscribe })}
-                />
-                <p className={`flex items-center gap-1.5 text-xs ${transcriber?.available ? "text-emerald-400" : "text-amber-300/80"}`}>
-                  {transcriber !== null && <StatusDot on={transcriber.available} />}
-                  {transcriber === null
-                    ? "Checking speech-to-text service…"
-                    : transcriber.available
-                      ? "Ready (Sota ASR, Khmer + English)"
-                      : `Unavailable: ${transcriber.error ?? "unknown error"}`}
-                </p>
-              </div>
-            </>
-          )}
-
-          {currentTab === "overlays" && (
-            <>
-              <p className="text-xs text-gray-500">Drawn on the video. Changes apply live, even while recording.</p>
-              <div className="space-y-2.5">
-                <Toggle
-                  label="Title banner"
-                  icon={<TypeIcon />}
-                  hint="Your name and topic, like a TV lower third."
-                  checked={settings.decorations.title.enabled}
-                  onChange={(enabled) => updateDecorations({ title: { enabled } })}
-                />
-                {settings.decorations.title.enabled && (
-                  <>
-                    <input
-                      className="select khmer"
-                      placeholder="Title, e.g. your name"
-                      maxLength={80}
-                      value={settings.decorations.title.text}
-                      onChange={(e) => updateDecorations({ title: { text: e.target.value } })}
-                    />
-                    <input
-                      className="select khmer"
-                      placeholder="Subtitle (optional), e.g. topic or role"
-                      maxLength={120}
-                      value={settings.decorations.title.subtitle}
-                      onChange={(e) => updateDecorations({ title: { subtitle: e.target.value } })}
-                    />
-                    <Segmented
-                      value={settings.decorations.title.position}
-                      onChange={(position) => updateDecorations({ title: { position } })}
-                      options={[
-                        { value: "bottom-left", label: "Bottom" },
-                        { value: "bottom-center", label: "Center" },
-                        { value: "top-left", label: "Top" },
-                      ]}
-                    />
-                  </>
-                )}
-              </div>
-              <div className="space-y-2.5 border-t border-white/10 pt-3">
-                <Toggle
-                  label="Logo / watermark"
-                  hint="PNG with a transparent background looks best."
-                  checked={settings.decorations.logo.enabled}
-                  onChange={(enabled) => updateDecorations({ logo: { enabled } })}
-                />
-                <div className="flex items-center gap-2">
-                  {settings.decorations.logo.src && (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={settings.decorations.logo.src}
-                      alt="Logo preview"
-                      className="h-10 w-10 rounded border border-white/10 bg-white/5 object-contain"
-                    />
-                  )}
-                  <label className="btn btn-secondary cursor-pointer py-1.5 text-xs">
-                    {settings.decorations.logo.src ? "Change image" : "Choose image"}
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                      className="sr-only"
-                      onChange={(e) => {
-                        void pickLogo(e.target.files?.[0]);
-                        e.target.value = "";
-                      }}
-                    />
-                  </label>
-                  {settings.decorations.logo.src && (
-                    <button
-                      className="btn btn-ghost py-1.5 text-xs"
-                      onClick={() => updateDecorations({ logo: { src: "", enabled: false } })}
+                  <Row label={t("set.quality")}>
+                    <select
+                      className="select"
+                      value={settings.resolution}
+                      onChange={(e) => update({ resolution: e.target.value as Settings["resolution"] })}
                     >
-                      Remove
-                    </button>
-                  )}
-                </div>
-                {settings.decorations.logo.enabled && settings.decorations.logo.src && (
-                  <>
-                    <Row label="Corner">
+                      <option value="720p">720p HD</option>
+                      <option value="1080p">1080p Full HD</option>
+                      <option value="1440p">1440p 2K</option>
+                    </select>
+                  </Row>
+                  <Row label={t("set.fps")}>
+                    <Segmented
+                      value={settings.fps}
+                      label={t("set.fps")}
+                      onChange={(fps) => update({ fps })}
+                      options={[
+                        { value: 30, label: "30 fps" },
+                        { value: 60, label: "60 fps" },
+                      ]}
+                    />
+                  </Row>
+                  {usesScreen && (
+                    <Row label={t("set.share")}>
                       <select
                         className="select"
-                        value={settings.decorations.logo.corner}
-                        onChange={(e) =>
-                          updateDecorations({ logo: { corner: e.target.value as Settings["decorations"]["logo"]["corner"] } })
-                        }
+                        value={settings.displaySurface}
+                        onChange={(e) => update({ displaySurface: e.target.value as Settings["displaySurface"] })}
                       >
-                        <option value="top-right">Top right</option>
-                        <option value="top-left">Top left</option>
-                        <option value="bottom-right">Bottom right</option>
-                        <option value="bottom-left">Bottom left</option>
+                        <option value="any">{t("set.share.any")}</option>
+                        <option value="monitor">{t("set.share.monitor")}</option>
+                        <option value="window">{t("set.share.window")}</option>
+                        <option value="browser">{t("set.share.browser")}</option>
                       </select>
                     </Row>
-                    <Row label="Size">
+                  )}
+                  <Row label={t("set.format")}>
+                    <select
+                      className="select"
+                      disabled={formats.length < 2}
+                      value={settings.format}
+                      onChange={(e) => update({ format: e.target.value as Settings["format"] })}
+                    >
+                      {formats.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.id === "mp4" ? t("set.format.mp4") : f.label}
+                        </option>
+                      ))}
+                    </select>
+                  </Row>
+                </>
+              )}
+
+              {currentTab === "camera" && usesCamera && (
+                <>
+                  {settings.mode === "screen_camera" && (
+                    <>
+                      <Toggle
+                        label={t("cam.show")}
+                        hint="Alt+C"
+                        checked={settings.overlay.visible}
+                        onChange={(visible) => updateOverlay({ visible })}
+                      />
+                      <Row label={t("cam.size")}>
+                        <Segmented
+                          value={settings.overlay.size}
+                          label={t("cam.size")}
+                          onChange={(size) => updateOverlay({ size })}
+                          options={[
+                            { value: "small", label: "S" },
+                            { value: "medium", label: "M" },
+                            { value: "large", label: "L" },
+                          ]}
+                        />
+                      </Row>
+                      <Row label={t("cam.shape")}>
+                        <Segmented
+                          value={settings.overlay.shape}
+                          label={t("cam.shape")}
+                          onChange={(shape) => updateOverlay({ shape })}
+                          options={[
+                            { value: "circle", label: t("cam.circle") },
+                            { value: "rounded", label: t("cam.rounded") },
+                            { value: "square", label: t("cam.square") },
+                          ]}
+                        />
+                      </Row>
+                    </>
+                  )}
+                  <Toggle label={t("cam.mirror")} checked={settings.overlay.mirror} onChange={(mirror) => updateOverlay({ mirror })} />
+                  {settings.mode === "screen_camera" && (
+                    <p className="flex items-center gap-2 rounded-lg bg-white/[0.04] px-3 py-2 text-xs text-muted">
+                      <MoveIcon className="h-3.5 w-3.5" /> {t("cam.dragHint")}
+                    </p>
+                  )}
+                </>
+              )}
+
+              {currentTab === "overlays" && (
+                <OverlaySettings settings={settings} updateDecorations={updateDecorations} onPickLogo={pickLogo} />
+              )}
+
+              {currentTab === "options" && (
+                <>
+                  <Group title={t("opt.recording")}>
+                    <Row label={t("opt.countdown")}>
                       <Segmented
-                        value={settings.decorations.logo.size}
-                        onChange={(size) => updateDecorations({ logo: { size } })}
+                        value={settings.countdown}
+                        label={t("opt.countdown")}
+                        onChange={(countdown) => update({ countdown })}
                         options={[
-                          { value: 0.08, label: "S" },
-                          { value: 0.12, label: "M" },
-                          { value: 0.18, label: "L" },
+                          { value: 0, label: t("opt.off") },
+                          { value: 3, label: "3s" },
+                          { value: 5, label: "5s" },
+                          { value: 10, label: "10s" },
                         ]}
                       />
                     </Row>
-                    <Row label="Opacity">
-                      <input
-                        type="range"
-                        min={0.2}
-                        max={1}
-                        step={0.05}
-                        value={settings.decorations.logo.opacity}
-                        onChange={(e) => updateDecorations({ logo: { opacity: Number(e.target.value) } })}
-                        className="w-full accent-[var(--color-brand)]"
-                        aria-label="Logo opacity"
-                      />
+                    <Row label={t("opt.autoStop")}>
+                      <select
+                        className="select"
+                        value={settings.autoStopMin}
+                        onChange={(e) => update({ autoStopMin: Number(e.target.value) })}
+                      >
+                        <option value={0}>{t("opt.never")}</option>
+                        {[1, 5, 10, 15, 30, 60, 120].map((m) => (
+                          <option key={m} value={m}>
+                            {t("opt.afterMin", { n: m })}
+                          </option>
+                        ))}
+                      </select>
                     </Row>
-                  </>
-                )}
-              </div>
-              <div className="border-t border-white/10 pt-3">
-                <Field label="Privacy screen text">
-                  <div className="flex items-center gap-2">
-                    <EyeOffIcon className="h-4 w-4 text-gray-400" />
-                    <input
-                      className="select khmer"
-                      maxLength={60}
-                      value={settings.decorations.brbText}
-                      onChange={(e) => updateDecorations({ brbText: e.target.value })}
+                    {settings.mic && (
+                      <Toggle
+                        label={t("opt.noise")}
+                        hint={t("opt.noiseHint")}
+                        checked={settings.noiseSuppression}
+                        onChange={(noiseSuppression) => update({ noiseSuppression })}
+                      />
+                    )}
+                  </Group>
+                  <Group title={t("opt.after")}>
+                    <Toggle
+                      label={t("opt.autoSave")}
+                      hint={t("opt.autoSaveHint")}
+                      checked={settings.autoUpload}
+                      onChange={(autoUpload) => update({ autoUpload })}
                     />
-                  </div>
-                </Field>
-                <p className="mt-1.5 text-xs text-gray-500">
-                  While recording, press Alt+B or the Privacy screen button to hide what you share.
-                </p>
-              </div>
-            </>
-          )}
-
-          {currentTab === "more" && (
-            <>
-              <Row label="Countdown">
-                <Segmented
-                  value={settings.countdown}
-                  disabled={busy}
-                  onChange={(countdown) => update({ countdown })}
-                  options={[
-                    { value: 0, label: "Off" },
-                    { value: 3, label: "3s" },
-                    { value: 5, label: "5s" },
-                    { value: 10, label: "10s" },
-                  ]}
-                />
-              </Row>
-              <Row label="Auto-stop">
-                <select
-                  className="select"
-                  disabled={busy}
-                  value={settings.autoStopMin}
-                  onChange={(e) => update({ autoStopMin: Number(e.target.value) })}
-                >
-                  <option value={0}>Never</option>
-                  {[1, 5, 10, 15, 30, 60, 120].map((m) => (
-                    <option key={m} value={m}>
-                      After {m} min
-                    </option>
-                  ))}
-                </select>
-              </Row>
-              <Toggle
-                label="Auto-save to library"
-                hint="Upload as soon as recording stops"
-                checked={settings.autoUpload}
-                onChange={(autoUpload) => update({ autoUpload })}
-              />
-            </>
-          )}
+                    <div className="space-y-1.5">
+                      <Toggle
+                        label={t("opt.subtitles")}
+                        icon={<CaptionsIcon />}
+                        hint={t("opt.subtitlesHint")}
+                        checked={settings.autoTranscribe}
+                        disabled={!transcriber?.available}
+                        onChange={(autoTranscribe) => update({ autoTranscribe })}
+                      />
+                      <p
+                        className={`flex items-center gap-1.5 text-xs ${
+                          transcriber?.available ? "text-emerald-400" : "text-amber-300/80"
+                        }`}
+                      >
+                        {transcriber !== null && <StatusDot on={transcriber.available} />}
+                        {transcriber === null
+                          ? t("svc.checking")
+                          : transcriber.available
+                            ? t("svc.ready")
+                            : t("svc.off")}
+                      </p>
+                    </div>
+                  </Group>
+                </>
+              )}
+            </div>
+          </aside>
         </div>
-      </aside>
+      </div>
     </div>
   );
 }
 
-// ------------------------------------------------------------------ mode picker
+// ------------------------------------------------------------------ live bar
 
-const MODES: { value: Mode; label: string; icon: React.ReactNode }[] = [
-  {
-    value: "screen",
-    label: "Screen",
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
-        <rect x="3" y="4" width="18" height="12" rx="2" />
-        <path d="M8 20h8M12 16v4" />
-      </svg>
-    ),
-  },
-  {
-    value: "screen_camera",
-    label: "Screen + Cam",
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
-        <rect x="3" y="4" width="18" height="12" rx="2" />
-        <path d="M8 20h8M12 16v4" />
-        <circle cx="16.5" cy="11.5" r="2.5" fill="currentColor" stroke="none" />
-      </svg>
-    ),
-  },
-  {
-    value: "camera",
-    label: "Camera",
-    icon: (
-      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
-        <rect x="3" y="6" width="13" height="12" rx="2" />
-        <path d="M16 10l5-3v10l-5-3z" />
-      </svg>
-    ),
-  },
-];
+/** Sticky bar while recording: timer and the actions you need without scrolling. */
+function LiveBar({
+  phase,
+  elapsedMs,
+  limitMin,
+  countdown,
+  micMuted,
+  hasMic,
+  bubble,
+  brb,
+  onPause,
+  onStop,
+  onMute,
+  onBubble,
+  onBrb,
+}: {
+  phase: Phase;
+  elapsedMs: number;
+  limitMin: number;
+  countdown: number;
+  micMuted: boolean;
+  hasMic: boolean;
+  /** Camera bubble visible? null when there is no bubble (not screen + camera). */
+  bubble: boolean | null;
+  brb: boolean;
+  onPause: () => void;
+  onStop: () => void;
+  onMute: () => void;
+  onBubble: () => void;
+  onBrb: () => void;
+}) {
+  const t = useT();
+  const counting = phase === "countdown";
+  const toggle = (on: boolean, label: string, key: string, icon: React.ReactNode, onClick: () => void, warn = false) => (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={on}
+      title={`${label} (${key})`}
+      className={`btn px-2.5 ${on ? (warn ? "bg-red-500/20 text-red-200 hover:bg-red-500/30" : "bg-white/15 text-white") : "btn-ghost"}`}
+    >
+      {icon}
+      <span className="hidden sm:inline">{label}</span>
+    </button>
+  );
+  return (
+    <div className="sticky top-16 z-20 flex flex-wrap items-center gap-2 rounded-2xl border border-line bg-surface/95 p-2 shadow-xl shadow-black/40 backdrop-blur">
+      <div className="flex items-center gap-2.5 px-2 font-mono text-lg tabular-nums" aria-live="off">
+        <span
+          className={`h-3 w-3 rounded-full ${
+            phase === "recording" ? "animate-pulse bg-brand" : counting ? "bg-white/40" : "bg-amber-400"
+          }`}
+        />
+        {counting ? (
+          <span className="font-sans text-sm text-gray-300">{t("live.startsIn", { n: countdown })}</span>
+        ) : (
+          <>
+            {formatDuration(elapsedMs / 1000)}
+            {limitMin > 0 && <span className="text-xs text-muted">/ {formatDuration(limitMin * 60)}</span>}
+            {phase === "paused" && <span className="chip font-sans text-amber-200">{t("live.paused")}</span>}
+          </>
+        )}
+      </div>
+
+      {!counting && (
+        <div className="flex flex-wrap items-center gap-1">
+          {hasMic && toggle(micMuted, micMuted ? t("live.micOff") : t("live.micOn"), "Alt+M", micMuted ? <MuteIcon /> : <MicIcon />, onMute, true)}
+          {bubble !== null && toggle(bubble, t("live.camera"), "Alt+C", <CameraIcon />, onBubble)}
+          {toggle(brb, t("live.privacy"), "Alt+B", <EyeOffIcon />, onBrb)}
+          <ShortcutsHelp />
+        </div>
+      )}
+
+      <div className="ml-auto flex items-center gap-2">
+        {counting ? (
+          <button className="btn btn-secondary" onClick={onStop}>
+            {t("common.cancel")}
+          </button>
+        ) : (
+          <>
+            <button className="btn btn-secondary" onClick={onPause} title={`${phase === "paused" ? t("live.resume") : t("live.pause")} (Alt+P)`}>
+              {phase === "paused" ? <PlayIcon /> : <PauseIcon />}
+              {phase === "paused" ? t("live.resume") : t("live.pause")}
+            </button>
+            <button className="btn btn-primary" onClick={onStop}>
+              <StopIcon /> {t("live.stop")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ShortcutsHelp() {
+  const t = useT();
+  const rows: [string, string][] = [
+    ["Alt+1…9", t("keys.scene")],
+    ["Alt+P", t("keys.pause")],
+    ["Alt+M", t("keys.mute")],
+    ["Alt+C", t("keys.camera")],
+    ["Alt+B", t("keys.privacy")],
+    ["Alt+D", t("tools.pen")],
+    ["Alt+H", t("tools.highlight")],
+    ["Alt+L", t("tools.laser")],
+    ["Alt+S", t("tools.spotlight")],
+    ["Alt+X", t("tools.clear")],
+    ["Esc", t("keys.esc")],
+  ];
+  return (
+    <details className="relative">
+      <summary
+        className="btn btn-ghost btn-icon cursor-pointer list-none [&::-webkit-details-marker]:hidden"
+        title={t("keys.title")}
+        aria-label={t("keys.title")}
+      >
+        <KeyboardIcon />
+      </summary>
+      <div className="card animate-pop absolute left-0 top-11 z-30 w-72 p-3 shadow-2xl shadow-black/50">
+        <p className="mb-2 text-xs text-muted">{t("keys.note")}</p>
+        <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-1.5 text-sm">
+          {rows.map(([k, label]) => (
+            <div key={k} className="contents">
+              <dt>
+                <kbd>{k}</kbd>
+              </dt>
+              <dd className="text-gray-300">{label}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </details>
+  );
+}
+
+// ------------------------------------------------------------------ setup: sources + start
+
+function SourceDock({
+  settings,
+  usesCamera,
+  usesScreen,
+  cams,
+  mics,
+  micPreview,
+  canStart,
+  onUpdate,
+  onStart,
+}: {
+  settings: Settings;
+  usesCamera: boolean;
+  usesScreen: boolean;
+  cams: MediaDeviceInfo[];
+  mics: MediaDeviceInfo[];
+  micPreview: MediaStream | null;
+  canStart: boolean;
+  onUpdate: (patch: Partial<Settings>) => void;
+  onStart: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="card space-y-4 p-4">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {usesCamera && (
+          <SourceTile icon={<CameraIcon />} title={t("src.camera")}>
+            <select
+              className="select"
+              aria-label={t("src.camera")}
+              value={settings.cameraDeviceId}
+              onChange={(e) => onUpdate({ cameraDeviceId: e.target.value })}
+            >
+              <option value="">{t("src.defaultCamera")}</option>
+              {cams.map((d, i) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label || `${t("src.camera")} ${i + 1}`}
+                </option>
+              ))}
+            </select>
+          </SourceTile>
+        )}
+        <SourceTile
+          icon={settings.mic ? <MicIcon /> : <MuteIcon />}
+          title={t("src.mic")}
+          on={settings.mic}
+          onToggle={(mic) => onUpdate({ mic })}
+        >
+          {settings.mic ? (
+            <div className="space-y-2">
+              <select
+                className="select"
+                aria-label={t("src.mic")}
+                value={settings.micDeviceId}
+                onChange={(e) => onUpdate({ micDeviceId: e.target.value })}
+              >
+                <option value="">{t("src.defaultMic")}</option>
+                {mics.map((d, i) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || `${t("src.mic")} ${i + 1}`}
+                  </option>
+                ))}
+              </select>
+              <MicMeter stream={micPreview} />
+            </div>
+          ) : (
+            <p className="py-2 text-xs text-muted">{t("src.micOff")}</p>
+          )}
+        </SourceTile>
+        {usesScreen && (
+          <SourceTile
+            icon={<SpeakerIcon />}
+            title={t("src.system")}
+            on={settings.systemAudio}
+            onToggle={(systemAudio) => onUpdate({ systemAudio })}
+          >
+            <p className="py-1 text-xs text-muted">{settings.systemAudio ? t("src.systemHint") : t("src.systemOff")}</p>
+          </SourceTile>
+        )}
+      </div>
+
+      <div className="flex flex-col items-stretch gap-3 border-t border-line pt-4 sm:flex-row sm:items-center">
+        <button className="btn btn-primary px-6 py-3 text-base" onClick={onStart} disabled={!canStart}>
+          <span className="h-3 w-3 rounded-full bg-white" />
+          {t("rec.start")}
+        </button>
+        <p className="text-sm text-muted">
+          {usesScreen ? t("rec.startHintScreen") : t("rec.startHintCamera")}
+          {settings.countdown > 0 && ` ${t("rec.countdownHint", { n: settings.countdown })}`}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function SourceTile({
+  icon,
+  title,
+  on,
+  onToggle,
+  children,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  /** When given, the tile has an on/off switch. */
+  on?: boolean;
+  onToggle?: (v: boolean) => void;
+  children: React.ReactNode;
+}) {
+  const off = on === false;
+  return (
+    <div className={`rounded-xl border border-line p-3 transition ${off ? "bg-transparent" : "bg-white/[0.03]"}`}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className={`flex items-center gap-2 text-sm font-medium ${off ? "text-muted" : "text-gray-100"}`}>
+          {icon}
+          {title}
+        </span>
+        {onToggle && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!on}
+            aria-label={title}
+            onClick={() => onToggle(!on)}
+            className={`relative h-5 w-9 shrink-0 rounded-full transition ${on ? "bg-brand" : "bg-white/15"}`}
+          >
+            <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${on ? "left-4.5" : "left-0.5"}`} />
+          </button>
+        )}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ overlays
+
+function OverlaySettings({
+  settings,
+  updateDecorations,
+  onPickLogo,
+}: {
+  settings: Settings;
+  updateDecorations: ReturnType<typeof useSettings>["updateDecorations"];
+  onPickLogo: (f: File | undefined) => void;
+}) {
+  const t = useT();
+  const d = settings.decorations;
+  return (
+    <>
+      <p className="text-xs text-muted">{t("ov.note")}</p>
+      <Group>
+        <Toggle
+          label={t("ov.title")}
+          icon={<TypeIcon />}
+          hint={t("ov.titleHint")}
+          checked={d.title.enabled}
+          onChange={(enabled) => updateDecorations({ title: { enabled } })}
+        />
+        {d.title.enabled && (
+          <>
+            <input
+              className="select khmer"
+              placeholder={t("ov.titlePh")}
+              aria-label={t("ov.title")}
+              maxLength={80}
+              value={d.title.text}
+              onChange={(e) => updateDecorations({ title: { text: e.target.value } })}
+            />
+            <input
+              className="select khmer"
+              placeholder={t("ov.subtitlePh")}
+              aria-label={t("ov.subtitlePh")}
+              maxLength={120}
+              value={d.title.subtitle}
+              onChange={(e) => updateDecorations({ title: { subtitle: e.target.value } })}
+            />
+            <Segmented
+              value={d.title.position}
+              label={t("ov.position")}
+              onChange={(position) => updateDecorations({ title: { position } })}
+              options={[
+                { value: "bottom-left", label: t("ov.bottom") },
+                { value: "bottom-center", label: t("ov.center") },
+                { value: "top-left", label: t("ov.top") },
+              ]}
+            />
+          </>
+        )}
+      </Group>
+      <Group>
+        <Toggle
+          label={t("ov.logo")}
+          hint={t("ov.logoHint")}
+          checked={d.logo.enabled}
+          disabled={!d.logo.src}
+          onChange={(enabled) => updateDecorations({ logo: { enabled } })}
+        />
+        <div className="flex items-center gap-2">
+          {d.logo.src && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={d.logo.src}
+              alt={t("ov.logoPreview")}
+              className="h-10 w-10 rounded border border-line bg-white/5 object-contain"
+            />
+          )}
+          <label className="btn btn-secondary cursor-pointer py-1.5 text-xs">
+            {d.logo.src ? t("ov.changeImage") : t("ov.chooseImage")}
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/svg+xml"
+              className="sr-only"
+              onChange={(e) => {
+                onPickLogo(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {d.logo.src && (
+            <button className="btn btn-ghost py-1.5 text-xs" onClick={() => updateDecorations({ logo: { src: "", enabled: false } })}>
+              {t("common.remove")}
+            </button>
+          )}
+        </div>
+        {d.logo.enabled && d.logo.src && (
+          <>
+            <Row label={t("ov.corner")}>
+              <select
+                className="select"
+                value={d.logo.corner}
+                onChange={(e) => updateDecorations({ logo: { corner: e.target.value as Settings["decorations"]["logo"]["corner"] } })}
+              >
+                <option value="top-right">{t("ov.topRight")}</option>
+                <option value="top-left">{t("ov.topLeft")}</option>
+                <option value="bottom-right">{t("ov.bottomRight")}</option>
+                <option value="bottom-left">{t("ov.bottomLeft")}</option>
+              </select>
+            </Row>
+            <Row label={t("cam.size")}>
+              <Segmented
+                value={d.logo.size}
+                label={t("cam.size")}
+                onChange={(size) => updateDecorations({ logo: { size } })}
+                options={[
+                  { value: 0.08, label: "S" },
+                  { value: 0.12, label: "M" },
+                  { value: 0.18, label: "L" },
+                ]}
+              />
+            </Row>
+            <Row label={t("ov.opacity")}>
+              <input
+                type="range"
+                min={0.2}
+                max={1}
+                step={0.05}
+                value={d.logo.opacity}
+                onChange={(e) => updateDecorations({ logo: { opacity: Number(e.target.value) } })}
+                className="w-full accent-[var(--color-brand)]"
+                aria-label={t("ov.opacity")}
+              />
+            </Row>
+          </>
+        )}
+      </Group>
+      <Group>
+        <Field label={t("ov.privacyText")} htmlFor="brb-text">
+          <div className="flex items-center gap-2">
+            <EyeOffIcon className="h-4 w-4 text-muted" />
+            <input
+              id="brb-text"
+              className="select khmer"
+              maxLength={60}
+              placeholder={t("brb.default")}
+              value={d.brbText}
+              onChange={(e) => updateDecorations({ brbText: e.target.value })}
+            />
+          </div>
+        </Field>
+        <p className="text-xs text-muted">{t("ov.privacyHint")}</p>
+      </Group>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------ mode picker
 
 function ModePicker({
   value,
@@ -1062,9 +1267,26 @@ function ModePicker({
   screenSupported: boolean;
   onChange: (m: Mode) => void;
 }) {
+  const t = useT();
+  const modes: { value: Mode; label: string; hint: string; icon: React.ReactNode }[] = [
+    { value: "screen", label: t("mode.screen"), hint: t("mode.screenHint"), icon: <MonitorIcon className="h-5 w-5" /> },
+    {
+      value: "screen_camera",
+      label: t("mode.both"),
+      hint: t("mode.bothHint"),
+      icon: (
+        <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8 20h8M12 16v4" />
+          <circle cx="16.5" cy="11.5" r="2.5" fill="currentColor" stroke="none" />
+        </svg>
+      ),
+    },
+    { value: "camera", label: t("mode.camera"), hint: t("mode.cameraHint"), icon: <CameraIcon className="h-5 w-5" /> },
+  ];
   return (
-    <div role="radiogroup" aria-label="Recording mode" className="grid grid-cols-3 gap-2">
-      {MODES.map((m) => {
+    <div role="radiogroup" aria-label={t("mode.label")} className="grid grid-cols-3 gap-2">
+      {modes.map((m) => {
         const selected = m.value === value;
         const off = disabled || (m.value !== "camera" && !screenSupported);
         return (
@@ -1075,14 +1297,17 @@ function ModePicker({
             aria-checked={selected}
             disabled={off && !selected}
             onClick={() => onChange(m.value)}
-            className={`flex flex-col items-center justify-center gap-1 rounded-xl border px-2 py-2 text-xs font-medium transition sm:flex-row sm:gap-2 sm:px-3 sm:py-2.5 sm:text-sm disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`flex flex-col items-center gap-1 rounded-xl border px-2 py-2.5 text-center transition sm:flex-row sm:gap-3 sm:px-4 sm:py-3 sm:text-left disabled:cursor-not-allowed disabled:opacity-40 ${
               selected
-                ? "border-brand bg-brand/10 text-white"
-                : "border-white/10 bg-white/[0.03] text-gray-400 hover:border-white/25 hover:text-gray-200"
+                ? "border-brand/70 bg-brand/10 text-white ring-1 ring-brand/40"
+                : "border-line bg-surface text-muted hover:border-white/25 hover:text-gray-200"
             }`}
           >
-            {m.icon}
-            <span className="truncate">{m.label}</span>
+            <span className={selected ? "text-brand" : ""}>{m.icon}</span>
+            <span className="min-w-0">
+              <span className="block truncate text-xs font-semibold sm:text-sm">{m.label}</span>
+              <span className="hidden truncate text-xs text-muted md:block">{m.hint}</span>
+            </span>
           </button>
         );
       })}
@@ -1091,6 +1316,16 @@ function ModePicker({
 }
 
 // ------------------------------------------------------------------ stage
+
+interface PenHandlers {
+  tool: PenTool;
+  begin: (x: number, y: number) => void;
+  move: (x: number, y: number) => void;
+  end: () => void;
+  hover: (x: number, y: number) => void;
+  leave: () => void;
+  click: (x: number, y: number) => void;
+}
 
 function Stage({
   phase,
@@ -1109,15 +1344,16 @@ function Stage({
   aspect: number;
   countdown: number;
   onMoveCamera: (x: number, y: number) => void;
-  /** When set, the stage becomes a drawing surface (pen / highlighter). */
-  pen: { begin: (x: number, y: number) => void; move: (x: number, y: number) => void; end: () => void } | null;
+  /** When set, the stage becomes a drawing / pointing surface. */
+  pen: PenHandlers | null;
 }) {
+  const t = useT();
   const o = settings.overlay;
   const showBubble = settings.mode === "screen_camera" && o.visible && phase !== "review";
   return (
     <div
-      className="relative mx-auto w-full overflow-hidden rounded-2xl border border-white/10 bg-black"
-      style={{ aspectRatio: String(aspect), maxWidth: `calc(70vh * ${aspect})` }}
+      className="relative mx-auto w-full overflow-hidden rounded-2xl border border-line bg-black shadow-2xl shadow-black/40"
+      style={{ aspectRatio: String(aspect), maxWidth: `calc(68vh * ${aspect})` }}
     >
       {liveStream ? (
         // The camera is already drawn into the live stream; the bubble below is an invisible drag handle.
@@ -1126,10 +1362,14 @@ function Stage({
         camPreview ? (
           <LiveVideo stream={camPreview} mirror={o.mirror} fit="cover" className="h-full w-full" />
         ) : (
-          <Placeholder text="Waiting for camera…" />
+          <Placeholder text={t("stage.waitingCamera")} />
         )
       ) : (
-        <Placeholder text={phase === "preparing" ? "Choose what to share…" : "Your screen will appear here"} screen />
+        <Placeholder
+          text={phase === "preparing" ? t("stage.choose") : t("stage.screenHere")}
+          sub={phase === "setup" ? t("stage.screenSub") : undefined}
+          screen
+        />
       )}
 
       {showBubble && (liveStream || camPreview) && (
@@ -1140,14 +1380,14 @@ function Stage({
 
       {phase === "countdown" && (
         <div className="pointer-events-none absolute inset-0 grid place-items-center bg-black/60">
-          <span key={countdown} className="text-8xl font-bold text-white drop-shadow-lg">
+          <span key={countdown} className="animate-pop text-8xl font-bold text-white drop-shadow-lg">
             {countdown}
           </span>
         </div>
       )}
       {phase === "paused" && (
         <div className="pointer-events-none absolute inset-0 grid place-items-center bg-black/50">
-          <span className="rounded-full bg-black/70 px-4 py-2 text-sm font-medium">Paused</span>
+          <span className="rounded-full bg-black/70 px-4 py-2 text-sm font-medium">{t("live.paused")}</span>
         </div>
       )}
       {phase === "recording" && (
@@ -1159,14 +1399,15 @@ function Stage({
   );
 }
 
-function Placeholder({ text, screen }: { text: string; screen?: boolean }) {
+function Placeholder({ text, sub, screen }: { text: string; sub?: string; screen?: boolean }) {
   return (
-    <div className="absolute inset-0 grid place-items-center bg-gradient-to-br from-[#151a24] to-[#0b0d12]">
-      <div className="text-center text-gray-500">
-        <div className="mx-auto mb-3 grid h-14 w-14 place-items-center rounded-xl border border-white/10">
+    <div className="absolute inset-0 grid place-items-center bg-[radial-gradient(ellipse_at_center,#1a1f2b_0%,#0b0c10_70%)]">
+      <div className="max-w-sm px-6 text-center text-muted">
+        <div className="mx-auto mb-3 grid h-14 w-14 place-items-center rounded-2xl border border-line bg-white/[0.03]">
           {screen ? <MonitorIcon className="h-7 w-7" /> : <CameraIcon className="h-7 w-7" />}
         </div>
-        <p className="text-sm">{text}</p>
+        <p className="text-sm font-medium text-gray-300">{text}</p>
+        {sub && <p className="mt-1 text-xs">{sub}</p>}
       </div>
     </div>
   );
@@ -1189,6 +1430,7 @@ function CameraBubble({
   stream: MediaStream | null;
   onMove: (x: number, y: number) => void;
 }) {
+  const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const grab = useRef<{ dx: number; dy: number } | null>(null);
   const [box, setBox] = useState({ w: 0, h: 0 });
@@ -1198,9 +1440,7 @@ function CameraBubble({
   useEffect(() => {
     const parent = ref.current?.parentElement;
     if (!parent) return;
-    const ro = new ResizeObserver(([entry]) =>
-      setBox({ w: entry.contentRect.width, h: entry.contentRect.height }),
-    );
+    const ro = new ResizeObserver(([entry]) => setBox({ w: entry.contentRect.width, h: entry.contentRect.height }));
     ro.observe(parent);
     return () => ro.disconnect();
   }, []);
@@ -1219,13 +1459,25 @@ function CameraBubble({
     onMove(cx / r.width, cy / r.height);
   };
 
+  // arrow keys move the bubble too (keyboard access)
+  const nudge = (e: React.KeyboardEvent) => {
+    const step = e.shiftKey ? 0.05 : 0.01;
+    const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    onMove(clamp(o.x + d[0], 0, 1), clamp(o.y + d[1], 0, 1));
+  };
+
   const live = !stream;
   return (
     <div
       ref={ref}
       role="slider"
-      aria-label="Camera position. Drag to move."
-      title="Drag to move the camera"
+      tabIndex={0}
+      aria-label={t("cam.dragLabel")}
+      aria-valuetext={`${Math.round(o.x * 100)}%, ${Math.round(o.y * 100)}%`}
+      title={t("cam.dragTitle")}
+      onKeyDown={nudge}
       onPointerDown={(e) => {
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -1263,19 +1515,19 @@ function CameraBubble({
           dragging ? "opacity-0" : "opacity-0 group-hover:opacity-100"
         }`}
       >
-        <MoveIcon className="h-3 w-3" /> Drag
+        <MoveIcon className="h-3 w-3" /> {t("cam.drag")}
       </span>
     </div>
   );
 }
 
-/** Transparent layer over the live preview that turns pointer moves into strokes (0..1 coordinates). */
-function PenLayer({
-  pen,
-}: {
-  pen: { begin: (x: number, y: number) => void; move: (x: number, y: number) => void; end: () => void };
-}) {
+/**
+ * Transparent layer over the live preview (0..1 coordinates).
+ * Pen / highlighter: drag to draw. Laser / spotlight: follows the pointer; clicks make a ripple.
+ */
+function PenLayer({ pen }: { pen: PenHandlers }) {
   const down = useRef(false);
+  const pointer = isPointerTool(pen.tool);
   const pos = (e: React.PointerEvent<HTMLDivElement>): [number, number] => {
     const r = e.currentTarget.getBoundingClientRect();
     return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
@@ -1283,21 +1535,24 @@ function PenLayer({
   const finish = () => {
     if (!down.current) return;
     down.current = false;
-    pen.end();
+    if (!pointer) pen.end();
   };
   return (
     <div
-      className="absolute inset-0 z-10 cursor-crosshair touch-none"
-      aria-label="Drawing surface"
+      className={`absolute inset-0 z-10 touch-none ${pointer ? "cursor-none" : "cursor-crosshair"}`}
+      aria-hidden="true"
       onPointerDown={(e) => {
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
         down.current = true;
-        pen.begin(...pos(e));
+        if (pointer) pen.click(...pos(e));
+        else pen.begin(...pos(e));
       }}
       onPointerMove={(e) => {
-        if (down.current) pen.move(...pos(e));
+        if (pointer) pen.hover(...pos(e));
+        else if (down.current) pen.move(...pos(e));
       }}
+      onPointerLeave={() => pointer && pen.leave()}
       onPointerUp={finish}
       onPointerCancel={finish}
     />

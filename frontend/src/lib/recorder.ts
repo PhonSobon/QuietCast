@@ -66,7 +66,10 @@ export const DEFAULT_DECORATIONS: Decorations = {
   brbText: "Be right back",
 };
 
-export type PenTool = "pen" | "highlighter";
+/** Drawing tools leave strokes; pointer tools (laser, spotlight) follow the pointer and show click ripples. */
+export type PenTool = "pen" | "highlighter" | "laser" | "spotlight";
+export type PointerTool = Extract<PenTool, "laser" | "spotlight">;
+export const isPointerTool = (t: PenTool | null): t is PointerTool => t === "laser" || t === "spotlight";
 
 interface Stroke {
   tool: PenTool;
@@ -82,6 +85,16 @@ const FONT = '"Inter", "Noto Sans Khmer", "Khmer OS Siemreap", "Leelawadee UI", 
 /** Auto-fading drawings stay this long, then fade out over FADE_OUT_MS. */
 const STROKE_LIFE_MS = 3000;
 const STROKE_FADE_OUT_MS = 600;
+/** How long the laser's trail stays visible, and how long a click ripple lasts. */
+const LASER_TRAIL_MS = 260;
+const RIPPLE_MS = 550;
+
+interface Ripple {
+  x: number;
+  y: number;
+  color: string;
+  at: number;
+}
 
 export interface RecordingResult {
   blob: Blob;
@@ -271,6 +284,8 @@ export class RecordingSession {
   private strokes: Stroke[] = [];
   private drawingStroke?: Stroke;
   private autoFade = true;
+  private pointer?: { tool: PointerTool; color: string; trail: { x: number; y: number; at: number }[] };
+  private ripples: Ripple[] = [];
 
   output?: MediaStream;
   width = 0;
@@ -334,6 +349,26 @@ export class RecordingSession {
   clearStrokes() {
     this.strokes = [];
     this.drawingStroke = undefined;
+  }
+
+  // ------------------------------------------------------------------ pointer tools (laser / spotlight)
+
+  /** Move the laser dot or spotlight to (x, y) as fractions of the frame; null hides it. */
+  movePointer(tool: PointerTool | null, color: string, x = 0, y = 0) {
+    if (!tool) {
+      this.pointer = undefined;
+      return;
+    }
+    const now = performance.now();
+    if (!this.pointer || this.pointer.tool !== tool) this.pointer = { tool, color, trail: [] };
+    this.pointer.color = color;
+    this.pointer.trail.push({ x, y, at: now });
+    this.pointer.trail = this.pointer.trail.filter((p) => now - p.at < LASER_TRAIL_MS);
+  }
+
+  /** Show an expanding ring at (x, y), so viewers can see where you clicked. */
+  clickRipple(x: number, y: number, color: string) {
+    this.ripples.push({ x, y, color, at: performance.now() });
   }
 
   /** When on, each drawing disappears a few seconds after you finish it. */
@@ -697,6 +732,7 @@ export class RecordingSession {
     const d = this.opts.decorations;
     if (this.active !== BRB_SCENE) {
       this.drawStrokes(ctx);
+      this.drawPointer(ctx);
       if (d.title.enabled && d.title.text.trim()) this.drawTitle(ctx);
     }
     if (d.logo.enabled && this.logoImg) this.drawLogo(ctx, this.logoImg);
@@ -754,6 +790,64 @@ export class RecordingSession {
       ctx.moveTo(p[0] * W, p[1] * H);
       if (p.length === 2) ctx.lineTo(p[0] * W + 0.1, p[1] * H); // a dot
       for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i] * W, p[i + 1] * H);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawPointer(ctx: CanvasRenderingContext2D) {
+    const W = this.width;
+    const H = this.height;
+    const now = performance.now();
+    const p = this.pointer;
+    const last = p?.trail[p.trail.length - 1];
+    ctx.save();
+    if (p && last && p.tool === "spotlight") {
+      // dim everything except a soft circle around the pointer
+      const r = H * 0.14;
+      const cx = last.x * W;
+      const cy = last.y * H;
+      const g = ctx.createRadialGradient(cx, cy, r * 0.85, cx, cy, r * 1.15);
+      g.addColorStop(0, "rgba(0,0,0,0)");
+      g.addColorStop(1, "rgba(0,0,0,0.62)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    } else if (p && last && p.tool === "laser") {
+      const trail = p.trail.filter((q) => now - q.at < LASER_TRAIL_MS);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = p.color;
+      for (let i = 1; i < trail.length; i++) {
+        const a = 1 - (now - trail[i].at) / LASER_TRAIL_MS;
+        ctx.globalAlpha = Math.max(0, a) * 0.6;
+        ctx.lineWidth = Math.max(2, H * 0.008) * a;
+        ctx.beginPath();
+        ctx.moveTo(trail[i - 1].x * W, trail[i - 1].y * H);
+        ctx.lineTo(trail[i].x * W, trail[i].y * H);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      const r = Math.max(5, H * 0.011);
+      ctx.shadowColor = p.color;
+      ctx.shadowBlur = r * 2.5;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(last.x * W, last.y * H, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.beginPath();
+      ctx.arc(last.x * W, last.y * H, r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    this.ripples = this.ripples.filter((rp) => now - rp.at < RIPPLE_MS);
+    for (const rp of this.ripples) {
+      const t = (now - rp.at) / RIPPLE_MS;
+      ctx.globalAlpha = 1 - t;
+      ctx.strokeStyle = rp.color;
+      ctx.lineWidth = Math.max(2, H * 0.005);
+      ctx.beginPath();
+      ctx.arc(rp.x * W, rp.y * H, H * (0.015 + 0.05 * t), 0, Math.PI * 2);
       ctx.stroke();
     }
     ctx.restore();

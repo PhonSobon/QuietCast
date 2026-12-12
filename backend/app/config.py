@@ -19,10 +19,6 @@ CORS_ORIGINS = [
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "4096"))
 FFMPEG = os.getenv("FFMPEG_PATH") or shutil.which("ffmpeg")
 
-# AI noise removal service (NVIDIA NemotronLabs RE-USE, see ../denoiser). Empty string disables it.
-DENOISER_URL = os.getenv("DENOISER_URL", "http://localhost:8001").rstrip("/")
-DENOISER_TIMEOUT_SEC = float(os.getenv("DENOISER_TIMEOUT_SEC", "3600"))
-
 # Speech-to-text service (Sota ASR Khmer, see ../transcriber). Empty string disables it.
 TRANSCRIBER_URL = os.getenv("TRANSCRIBER_URL", "http://localhost:8002").rstrip("/")
 TRANSCRIBER_TIMEOUT_SEC = float(os.getenv("TRANSCRIBER_TIMEOUT_SEC", "1800"))

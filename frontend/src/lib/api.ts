@@ -7,7 +7,6 @@ export type JobStatus = "none" | "processing" | "done" | "failed";
 export interface Health {
   status: string;
   ffmpeg: boolean;
-  denoiser: { available: boolean; device: string | null; error: string | null };
   transcriber: { available: boolean; languages: string[] | null; error: string | null };
 }
 
@@ -23,13 +22,22 @@ export interface Recording {
   has_thumbnail: boolean;
   has_mp4: boolean;
   convert_status: JobStatus;
-  has_denoised: boolean;
-  denoise_status: JobStatus;
-  denoise_error: string | null;
   has_transcript: boolean;
   transcript_status: JobStatus;
   transcript_error: string | null;
+  /** "" = not in a folder */
+  folder: string;
+  tags: string[];
   created_at: string;
+}
+
+export type SortOrder = "newest" | "oldest" | "longest" | "largest" | "title";
+
+export interface LibraryIndex {
+  total: number;
+  unfiled: number;
+  folders: { name: string; count: number }[];
+  tags: { name: string; count: number }[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -51,20 +59,31 @@ export function health() {
   return request<Health>("/api/health");
 }
 
-export function listRecordings(q?: string) {
-  const qs = q ? `?q=${encodeURIComponent(q)}` : "";
-  return request<Recording[]>(`/api/recordings${qs}`);
+export function listRecordings(opts: { q?: string; folder?: string | null; tag?: string | null; sort?: SortOrder } = {}) {
+  const p = new URLSearchParams();
+  if (opts.q) p.set("q", opts.q);
+  // folder "" = only recordings that are not in a folder; null/undefined = all
+  if (opts.folder !== null && opts.folder !== undefined) p.set("folder", opts.folder);
+  if (opts.tag) p.set("tag", opts.tag);
+  if (opts.sort && opts.sort !== "newest") p.set("sort", opts.sort);
+  const qs = p.toString();
+  return request<Recording[]>(`/api/recordings${qs ? `?${qs}` : ""}`);
+}
+
+export function libraryIndex() {
+  return request<LibraryIndex>("/api/library");
 }
 
 export function getRecording(id: string) {
   return request<Recording>(`/api/recordings/${id}`);
 }
 
-export function renameRecording(id: string, title: string) {
+/** Change the title, folder and/or tags; fields that are left out stay as they are. */
+export function updateRecording(id: string, patch: { title?: string; folder?: string; tags?: string[] }) {
   return request<Recording>(`/api/recordings/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title }),
+    body: JSON.stringify(patch),
   });
 }
 
@@ -83,11 +102,6 @@ export function trimRecording(id: string, start: number, end: number) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ start, end }),
   });
-}
-
-/** Remove background noise with NVIDIA NemotronLabs RE-USE (server-side, async). */
-export function denoiseRecording(id: string) {
-  return request<Recording>(`/api/recordings/${id}/denoise`, { method: "POST" });
 }
 
 /** Speech to text (Khmer / English) with Sota ASR; makes subtitles (server-side, async). */
@@ -118,7 +132,7 @@ export function captionsUrl(id: string, format: "vtt" | "srt" | "txt" = "vtt", d
   return `${API_URL}/api/recordings/${id}/captions?${p}`;
 }
 
-export function fileUrl(id: string, opts: { format?: "original" | "mp4" | "denoised"; download?: boolean } = {}) {
+export function fileUrl(id: string, opts: { format?: "original" | "mp4"; download?: boolean } = {}) {
   const p = new URLSearchParams();
   if (opts.format) p.set("format", opts.format);
   if (opts.download) p.set("download", "true");
@@ -130,16 +144,21 @@ export function thumbnailUrl(id: string) {
   return `${API_URL}/api/recordings/${id}/thumbnail`;
 }
 
+/** The page where anyone who can reach this app can watch a recording. */
+export function watchUrl(id: string) {
+  return `${window.location.origin}/watch/${id}`;
+}
+
 export interface UploadMeta {
   title: string;
   durationSec: number;
   mode: RecordingMode;
   width?: number;
   height?: number;
-  /** Run AI noise removal after upload */
-  denoise?: boolean;
   /** Make subtitles (speech to text) after upload */
   transcribe?: boolean;
+  folder?: string;
+  tags?: string[];
 }
 
 /** Upload with progress reporting (fetch has no upload progress, so use XHR). */
@@ -158,8 +177,9 @@ export function uploadRecording(
     form.append("mode", meta.mode);
     if (meta.width) form.append("width", String(meta.width));
     if (meta.height) form.append("height", String(meta.height));
-    if (meta.denoise) form.append("denoise", "true");
     if (meta.transcribe) form.append("transcribe", "true");
+    if (meta.folder) form.append("folder", meta.folder);
+    if (meta.tags?.length) form.append("tags", meta.tags.join(","));
 
     xhr.open("POST", `${API_URL}/api/recordings`);
     xhr.upload.onprogress = (e) => {

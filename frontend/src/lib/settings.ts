@@ -20,8 +20,6 @@ export interface Settings {
   countdown: 0 | 3 | 5 | 10;
   autoStopMin: number;
   autoUpload: boolean;
-  /** AI noise removal with NVIDIA RE-USE (applied on the server after saving) */
-  aiDenoise: boolean;
   /** Speech to text / subtitles with Sota ASR (Khmer + English), made on the server after saving */
   autoTranscribe: boolean;
 }
@@ -43,7 +41,6 @@ export const DEFAULT_SETTINGS: Settings = {
   countdown: 3,
   autoStopMin: 0,
   autoUpload: false,
-  aiDenoise: false,
   autoTranscribe: false,
 };
 
@@ -77,6 +74,7 @@ export function useSettings() {
           title: { ...DEFAULT_DECORATIONS.title, ...(d.title ?? {}) },
           logo: { ...DEFAULT_DECORATIONS.logo, ...(d.logo ?? {}) },
         };
+        delete saved.aiDenoise; // AI noise removal was removed
         setSettings({ ...DEFAULT_SETTINGS, ...saved, overlay, decorations });
       }
     } catch {

@@ -2,11 +2,13 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type Recording, uploadRecording } from "@/lib/api";
+import { type LibraryIndex, type Recording, libraryIndex, uploadRecording, watchUrl } from "@/lib/api";
 import { defaultTitle, downloadBlob, formatBytes, formatDuration, safeFilename } from "@/lib/format";
+import { useT } from "@/lib/i18n";
 import type { Mode, RecordingResult } from "@/lib/recorder";
 import SeekableVideo from "./SeekableVideo";
-import { ArrowRightIcon, DownloadIcon, RecordIcon, UploadCloudIcon } from "./icons";
+import { ArrowRightIcon, CaptionsIcon, CheckIcon, CopyIcon, DownloadIcon, RecordIcon, UploadCloudIcon } from "./icons";
+import { Alert, Field, FolderInput, TagInput, Toggle } from "./ui";
 
 export type ReviewResult = RecordingResult & { url: string; mode: Mode };
 
@@ -19,8 +21,6 @@ type UploadState =
 export default function ReviewPanel({
   result,
   autoUpload,
-  aiDenoise,
-  denoiserAvailable,
   autoTranscribe,
   transcriberAvailable,
   onSaved,
@@ -28,36 +28,47 @@ export default function ReviewPanel({
 }: {
   result: ReviewResult;
   autoUpload: boolean;
-  aiDenoise: boolean;
-  denoiserAvailable: boolean;
   autoTranscribe: boolean;
   transcriberAvailable: boolean;
   onSaved: () => void;
   onDone: () => void;
 }) {
+  const t = useT();
   const [title, setTitle] = useState(defaultTitle);
+  const [folder, setFolder] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
+  const [index, setIndex] = useState<LibraryIndex | null>(null);
   const [upload, setUpload] = useState<UploadState>({ status: "idle" });
   const [downloaded, setDownloaded] = useState(false);
-  const [denoise, setDenoise] = useState(aiDenoise);
   const [transcribe, setTranscribe] = useState(autoTranscribe);
+  const [copied, setCopied] = useState(false);
   const abortRef = useRef<(() => void) | null>(null);
   const autoStarted = useRef(false);
 
   const ext = result.mimeType.includes("mp4") ? "mp4" : "webm";
   const kept = downloaded || upload.status === "done";
+  const locked = upload.status === "uploading" || upload.status === "done";
+
+  // existing folders and tags, offered as suggestions
+  useEffect(() => {
+    libraryIndex()
+      .then(setIndex)
+      .catch(() => {});
+  }, []);
 
   const save = useCallback(async () => {
     setUpload({ status: "uploading", progress: 0 });
     const { promise, abort } = uploadRecording(
       result.blob,
       {
-        title: title.trim() || "Untitled recording",
+        title: title.trim() || t("review.untitled"),
         durationSec: result.durationSec,
         mode: result.mode,
         width: result.width,
         height: result.height,
-        denoise,
         transcribe,
+        folder: folder.trim(),
+        tags,
       },
       (progress) => setUpload({ status: "uploading", progress }),
     );
@@ -71,7 +82,7 @@ export default function ReviewPanel({
     } finally {
       abortRef.current = null;
     }
-  }, [result, title, denoise, transcribe, onSaved]);
+  }, [result, title, transcribe, folder, tags, onSaved, t]);
 
   useEffect(() => {
     if (autoUpload && !autoStarted.current) {
@@ -89,162 +100,155 @@ export default function ReviewPanel({
   };
 
   const discard = () => {
-    if (!kept && !confirm("Discard this recording? It hasn't been downloaded or saved.")) return;
+    if (!kept && !confirm(t("review.discardConfirm"))) return;
     abortRef.current?.();
     onDone();
   };
 
+  const copyLink = async (id: string) => {
+    try {
+      await navigator.clipboard.writeText(watchUrl(id));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* clipboard blocked: the link is also shown as text */
+    }
+  };
+
   return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
-      <div className="overflow-hidden rounded-2xl border border-white/10 bg-black">
-        <SeekableVideo src={result.url} className="aspect-video w-full" />
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">{t("review.title")}</h1>
+        <p className="text-sm text-muted">{t("review.subtitle")}</p>
       </div>
-
-      <aside className="card h-fit space-y-5 p-5">
-        <div>
-          <h2 className="text-lg font-semibold">Recording ready</h2>
-          <p className="text-sm text-gray-400">Preview it, then download or save it to your library.</p>
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="space-y-3">
+          <div className="overflow-hidden rounded-2xl border border-line bg-black shadow-2xl shadow-black/40">
+            <SeekableVideo src={result.url} className="aspect-video w-full" />
+          </div>
+          <dl className="flex flex-wrap gap-x-5 gap-y-1 px-1 text-sm text-muted">
+            <Info label={t("review.duration")} value={formatDuration(result.durationSec)} />
+            <Info label={t("review.size")} value={formatBytes(result.blob.size)} />
+            <Info label={t("review.resolution")} value={result.width ? `${result.width}×${result.height}` : "—"} />
+            <Info label={t("review.format")} value={ext.toUpperCase()} />
+          </dl>
         </div>
 
-        <div>
-          <label className="label" htmlFor="rec-title">
-            Title
-          </label>
-          <input
-            id="rec-title"
-            className="select"
-            value={title}
-            maxLength={200}
-            disabled={upload.status === "uploading" || upload.status === "done"}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </div>
+        <aside className="card h-fit space-y-4 p-5">
+          <Field label={t("review.name")} htmlFor="rec-title">
+            <input
+              id="rec-title"
+              className="select khmer"
+              value={title}
+              maxLength={200}
+              disabled={locked}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </Field>
+          <Field label={t("org.folder")} htmlFor="rec-folder">
+            <FolderInput
+              id="rec-folder"
+              value={folder}
+              onChange={setFolder}
+              folders={index?.folders.map((f) => f.name) ?? []}
+              placeholder={t("org.folderPh")}
+              disabled={locked}
+            />
+          </Field>
+          <div>
+            <span className="label">{t("org.tags")}</span>
+            <TagInput
+              value={tags}
+              onChange={setTags}
+              placeholder={t("org.tagsPh")}
+              suggestions={index?.tags.map((x) => x.name) ?? []}
+              removeLabel={(tag) => t("org.removeTag", { tag })}
+              disabled={locked}
+            />
+          </div>
 
-        <dl className="grid grid-cols-2 gap-3 text-sm">
-          <Info label="Duration" value={formatDuration(result.durationSec)} />
-          <Info label="Size" value={formatBytes(result.blob.size)} />
-          <Info label="Resolution" value={result.width ? `${result.width}×${result.height}` : "—"} />
-          <Info label="Format" value={ext.toUpperCase()} />
-        </dl>
-
-        <div className="space-y-2">
-          <button className="btn btn-secondary w-full" onClick={download}>
-            <DownloadIcon /> Download to computer
-          </button>
-          {ext === "webm" && (
-            <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-              This browser recorded WebM, which Telegram and phones often can&apos;t play. Save it to the library to get
-              an MP4 that plays everywhere (made automatically).
-            </p>
+          {upload.status !== "done" && (
+            <Toggle
+              label={t("review.subtitles")}
+              icon={<CaptionsIcon />}
+              hint={transcriberAvailable ? t("review.subtitlesHint") : t("svc.off")}
+              checked={transcribe}
+              disabled={!transcriberAvailable || locked}
+              onChange={setTranscribe}
+            />
           )}
 
-          {upload.status === "idle" && (
-            <>
-              <label
-                className={`flex items-start gap-2 rounded-lg bg-white/[0.04] px-3 py-2 text-sm ${
-                  denoiserAvailable ? "cursor-pointer" : "opacity-50"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-[var(--color-brand)]"
-                  checked={denoise}
-                  disabled={!denoiserAvailable}
-                  onChange={(e) => setDenoise(e.target.checked)}
-                />
-                <span>
-                  Remove background noise with AI
-                  <span className="block text-xs text-gray-500">
-                    {denoiserAvailable
-                      ? "NVIDIA RE-USE runs on the server after upload; the original is kept."
-                      : "AI service is not running."}
-                  </span>
-                </span>
-              </label>
-              <label
-                className={`flex items-start gap-2 rounded-lg bg-white/[0.04] px-3 py-2 text-sm ${
-                  transcriberAvailable ? "cursor-pointer" : "opacity-50"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-[var(--color-brand)]"
-                  checked={transcribe}
-                  disabled={!transcriberAvailable}
-                  onChange={(e) => setTranscribe(e.target.checked)}
-                />
-                <span>
-                  Make subtitles (Khmer / English)
-                  <span className="block text-xs text-gray-500">
-                    {transcriberAvailable
-                      ? "Speech to text on the server; uses the clean audio when noise removal is on."
-                      : "Speech-to-text service is not running."}
-                  </span>
-                </span>
-              </label>
-              <button className="btn btn-primary w-full" onClick={save}>
-                <UploadCloudIcon /> Save to library
-              </button>
-            </>
-          )}
-          {upload.status === "uploading" && (
-            <div className="space-y-2">
-              <div className="h-2 overflow-hidden rounded-full bg-white/10">
-                <div
-                  className="h-full bg-brand transition-[width]"
-                  style={{ width: `${Math.round(upload.progress * 100)}%` }}
-                />
-              </div>
-              <div className="flex items-center justify-between text-xs text-gray-400">
-                <span>Uploading… {Math.round(upload.progress * 100)}%</span>
-                <button className="hover:text-white" onClick={() => abortRef.current?.()}>
-                  Cancel
+          <div className="space-y-2 border-t border-line pt-4">
+            {(upload.status === "idle" || upload.status === "error") && (
+              <>
+                {upload.status === "error" && <Alert>{upload.message}</Alert>}
+                <button className="btn btn-primary w-full py-2.5" onClick={save}>
+                  <UploadCloudIcon /> {upload.status === "error" ? t("review.retry") : t("review.save")}
                 </button>
+              </>
+            )}
+            {upload.status === "uploading" && (
+              <div className="space-y-2 rounded-xl bg-white/[0.04] p-3">
+                <div className="h-2 overflow-hidden rounded-full bg-white/10">
+                  <div className="h-full bg-brand transition-[width]" style={{ width: `${Math.round(upload.progress * 100)}%` }} />
+                </div>
+                <div className="flex items-center justify-between text-xs text-muted">
+                  <span>{t("review.uploading", { n: Math.round(upload.progress * 100) })}</span>
+                  <button className="hover:text-white" onClick={() => abortRef.current?.()}>
+                    {t("common.cancel")}
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
-          {upload.status === "done" && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">
-              Saved to library.
-              {upload.recording.denoise_status === "processing" && " AI noise removal is running…"}
-              {upload.recording.transcript_status === "processing" && " Making subtitles…"}{" "}
-              <Link href="/library" className="inline-flex items-center gap-1 underline">
-                Open library <ArrowRightIcon className="h-3.5 w-3.5" />
-              </Link>
-            </div>
-          )}
-          {upload.status === "error" && (
-            <div className="space-y-2">
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-200">
-                {upload.message}
+            )}
+            {upload.status === "done" && (
+              <div className="space-y-2">
+                <Alert tone="success">
+                  <p className="font-medium">{t("review.saved")}</p>
+                  <p className="text-xs opacity-80">
+                    {upload.recording.convert_status === "processing" && t("review.makingMp4")}
+                    {upload.recording.transcript_status === "processing" && ` ${t("review.makingSubs")}`}
+                  </p>
+                </Alert>
+                <div className="grid grid-cols-2 gap-2">
+                  <button className="btn btn-secondary" onClick={() => void copyLink(upload.recording.id)}>
+                    {copied ? <CheckIcon className="text-emerald-400" /> : <CopyIcon />}
+                    {copied ? t("share.copied") : t("share.copy")}
+                  </button>
+                  <Link href="/library" className="btn btn-secondary">
+                    {t("review.openLibrary")} <ArrowRightIcon className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
               </div>
-              <button className="btn btn-primary w-full" onClick={save}>
-                Retry upload
-              </button>
-            </div>
-          )}
-        </div>
-
-        <div className="flex gap-2 border-t border-white/10 pt-4">
-          <button className="btn btn-secondary flex-1" onClick={kept ? onDone : discard}>
-            <RecordIcon className="h-3 w-3" /> New recording
-          </button>
-          {!kept && (
-            <button className="btn btn-ghost text-red-300" onClick={discard}>
-              Discard
+            )}
+            <button className="btn btn-secondary w-full" onClick={download}>
+              <DownloadIcon /> {downloaded ? t("review.downloadAgain") : t("review.download")}
             </button>
-          )}
-        </div>
-      </aside>
+            {ext === "webm" && upload.status !== "done" && (
+              <p className="text-xs text-amber-200/80">{t("review.webmNote")}</p>
+            )}
+          </div>
+
+          <div className="flex gap-2 border-t border-line pt-4">
+            <button className="btn btn-ghost flex-1" onClick={kept ? onDone : discard}>
+              <RecordIcon className="h-3 w-3 text-brand" /> {t("review.new")}
+            </button>
+            {!kept && (
+              <button className="btn btn-danger" onClick={discard}>
+                {t("review.discard")}
+              </button>
+            )}
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }
 
 function Info({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-lg bg-white/[0.04] px-3 py-2">
-      <dt className="text-xs text-gray-500">{label}</dt>
-      <dd className="font-medium tabular-nums">{value}</dd>
+    <div className="flex gap-1.5">
+      <dt>{label}</dt>
+      <dd className="font-medium tabular-nums text-gray-200">{value}</dd>
     </div>
   );
 }

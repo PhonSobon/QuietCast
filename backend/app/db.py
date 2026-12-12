@@ -24,12 +24,14 @@ CREATE TABLE IF NOT EXISTS recordings (
 
 # Columns added after the first release (migrated in place)
 EXTRA_COLUMNS = {
+    # left over from the removed AI noise-removal feature; only read to delete old files
     "denoised_filename": "TEXT",
-    "denoise_status": "TEXT NOT NULL DEFAULT 'none'",
-    "denoise_error": "TEXT",
     "transcript_status": "TEXT NOT NULL DEFAULT 'none'",
     "transcript_error": "TEXT",
     "transcript_text": "TEXT",
+    "folder": "TEXT NOT NULL DEFAULT ''",
+    # JSON array of strings
+    "tags": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 
@@ -43,10 +45,6 @@ def init_db() -> None:
         # Jobs interrupted by a server restart will never finish
         conn.execute(
             "UPDATE recordings SET convert_status = 'failed' WHERE convert_status = 'processing'"
-        )
-        conn.execute(
-            "UPDATE recordings SET denoise_status = 'failed', denoise_error = 'Interrupted by server restart' "
-            "WHERE denoise_status = 'processing'"
         )
         conn.execute(
             "UPDATE recordings SET transcript_status = 'failed', transcript_error = 'Interrupted by server restart' "

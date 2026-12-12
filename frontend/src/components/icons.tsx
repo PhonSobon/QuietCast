@@ -244,3 +244,113 @@ export const EyeOffIcon = (p: IconProps) =>
   );
 
 export const TypeIcon = (p: IconProps) => base(<path d="M5 6V4h14v2M12 4v16M9 20h6" />, p);
+
+export const FolderIcon = (p: IconProps) =>
+  base(<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2.2h7.4A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5Z" />, p);
+
+export const TagIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M3.5 12.1V4.5a1 1 0 0 1 1-1h7.6l8.4 8.4a1.4 1.4 0 0 1 0 2l-6.6 6.6a1.4 1.4 0 0 1-2 0Z" />
+      <circle cx="8.3" cy="8.3" r="1.3" />
+    </>,
+    p,
+  );
+
+export const ShareIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M12 3v12M7.5 7.5 12 3l4.5 4.5" />
+      <path d="M5 13v5.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V13" />
+    </>,
+    p,
+  );
+
+export const CopyIcon = (p: IconProps) =>
+  base(
+    <>
+      <rect x="8.5" y="8.5" width="12" height="12" rx="2" />
+      <path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" />
+    </>,
+    p,
+  );
+
+export const CheckIcon = (p: IconProps) => base(<path d="m5 12.5 4.5 4.5L19 7.5" />, p);
+
+export const LaserIcon = (p: IconProps) =>
+  base(
+    <>
+      <circle cx="12" cy="12" r="3" fill="currentColor" />
+      <path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8" />
+    </>,
+    p,
+  );
+
+export const SpotlightIcon = (p: IconProps) =>
+  base(
+    <>
+      <circle cx="12" cy="12" r="8.5" strokeDasharray="2.5 2.5" />
+      <circle cx="12" cy="12" r="4" />
+    </>,
+    p,
+  );
+
+export const KeyboardIcon = (p: IconProps) =>
+  base(
+    <>
+      <rect x="2.5" y="6" width="19" height="12" rx="2" />
+      <path d="M6.5 10h1M10.5 10h1M14.5 10h1M6.5 14h11" />
+    </>,
+    p,
+  );
+
+export const SettingsIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" />
+      <circle cx="16" cy="6" r="2" />
+      <circle cx="10" cy="12" r="2" />
+      <circle cx="18" cy="18" r="2" />
+    </>,
+    p,
+  );
+
+export const SearchIcon = (p: IconProps) =>
+  base(
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m20 20-4.2-4.2" />
+    </>,
+    p,
+  );
+
+export const MoreIcon = (p: IconProps) =>
+  base(
+    <>
+      <circle cx="5.5" cy="12" r="1.6" />
+      <circle cx="12" cy="12" r="1.6" />
+      <circle cx="18.5" cy="12" r="1.6" />
+    </>,
+    p,
+    true,
+  );
+
+export const InboxIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M3.5 13.5 6 5.5h12l2.5 8v5a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5Z" />
+      <path d="M3.5 13.5h5l1.5 2.5h4l1.5-2.5h5" />
+    </>,
+    p,
+  );
+
+export const GridIcon = (p: IconProps) =>
+  base(
+    <>
+      <rect x="4" y="4" width="7" height="7" rx="1.5" />
+      <rect x="13" y="4" width="7" height="7" rx="1.5" />
+      <rect x="4" y="13" width="7" height="7" rx="1.5" />
+      <rect x="13" y="13" width="7" height="7" rx="1.5" />
+    </>,
+    p,
+  );
