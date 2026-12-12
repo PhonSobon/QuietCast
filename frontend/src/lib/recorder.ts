@@ -3,9 +3,10 @@
  *
  * - Screen: navigator.mediaDevices.getDisplayMedia
  * - Camera / microphone: navigator.mediaDevices.getUserMedia
- * - Screen + camera: both are drawn onto a <canvas> (camera as a bubble in a corner)
- *   and the canvas is captured as the output video track.
- * - Microphone + system audio are mixed with the Web Audio API.
+ * - Screen recordings are drawn onto a <canvas> (camera as a draggable bubble) and the canvas
+ *   is captured as the output video track. Because the recorder only sees the canvas, more
+ *   screens / windows / tabs can be added and switched between mid-recording (like OBS scenes).
+ * - Microphone + system audio go through a Web Audio mixer (live volume, mute, level meters).
  * - Encoding: MediaRecorder.
  */
 
@@ -35,7 +36,52 @@ export interface RecorderOptions {
   cameraDeviceId?: string;
   mimeType: string;
   overlay: OverlayOptions;
+  decorations: Decorations;
 }
+
+/** Things drawn on top of every frame (OBS "sources"): a title banner, a logo, the privacy-screen text. */
+export interface Decorations {
+  title: {
+    enabled: boolean;
+    text: string;
+    subtitle: string;
+    position: "bottom-left" | "top-left" | "bottom-center";
+  };
+  logo: {
+    enabled: boolean;
+    /** Image as a data: URL (resized when picked, so it fits in settings storage). */
+    src: string;
+    corner: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+    /** Width as a fraction of the frame width. */
+    size: number;
+    opacity: number;
+  };
+  /** Text on the privacy / "be right back" scene. */
+  brbText: string;
+}
+
+export const DEFAULT_DECORATIONS: Decorations = {
+  title: { enabled: false, text: "", subtitle: "", position: "bottom-left" },
+  logo: { enabled: false, src: "", corner: "top-right", size: 0.12, opacity: 0.9 },
+  brbText: "Be right back",
+};
+
+export type PenTool = "pen" | "highlighter";
+
+interface Stroke {
+  tool: PenTool;
+  color: string;
+  /** Flat list of x,y pairs as fractions of the frame (0..1). */
+  points: number[];
+  /** When the stroke was finished (performance.now), for auto-fade. */
+  doneAt?: number;
+}
+
+const BRAND = "#ef4444";
+const FONT = '"Inter", "Noto Sans Khmer", "Khmer OS Siemreap", "Leelawadee UI", "Khmer UI", system-ui, sans-serif';
+/** Auto-fading drawings stay this long, then fade out over FADE_OUT_MS. */
+const STROKE_LIFE_MS = 3000;
+const STROKE_FADE_OUT_MS = 600;
 
 export interface RecordingResult {
   blob: Blob;
@@ -68,11 +114,13 @@ export interface FormatOption {
 export function getSupportedFormats(): FormatOption[] {
   if (typeof MediaRecorder === "undefined") return [];
   const candidates: FormatOption[] = [
+    // MP4 first: it plays in Telegram, WhatsApp and on phones; WebM does not
+    { id: "mp4", label: "MP4 (H.264) - best for sharing", mimeType: "video/mp4;codecs=avc1,mp4a.40.2" },
+    { id: "mp4", label: "MP4 (H.264) - best for sharing", mimeType: "video/mp4;codecs=avc1.640028,mp4a.40.2" },
+    { id: "mp4", label: "MP4", mimeType: "video/mp4" },
     { id: "webm", label: "WebM (VP9)", mimeType: "video/webm;codecs=vp9,opus" },
     { id: "webm", label: "WebM (VP8)", mimeType: "video/webm;codecs=vp8,opus" },
     { id: "webm", label: "WebM", mimeType: "video/webm" },
-    { id: "mp4", label: "MP4 (H.264)", mimeType: "video/mp4;codecs=avc1,mp4a.40.2" },
-    { id: "mp4", label: "MP4", mimeType: "video/mp4" },
   ];
   const out: FormatOption[] = [];
   for (const c of candidates) {
@@ -161,14 +209,55 @@ function drawFrame(
   }
 }
 
+/** A scene the recording can show: one shared screen / window / tab, or the camera full-frame. */
+export interface SceneInfo {
+  id: string;
+  label: string;
+  kind: "screen" | "camera";
+  stream: MediaStream;
+  /** Can this source be closed from the scenes panel? */
+  removable: boolean;
+}
+
+export interface AudioLevels {
+  mic: number | null;
+  system: number | null;
+}
+
+interface ScreenSource {
+  id: string;
+  label: string;
+  stream: MediaStream;
+  video: HTMLVideoElement;
+  /** This screen's own audio (tab / system sound), audible only while it is the live scene. */
+  gain?: GainNode;
+}
+
+export const CAMERA_SCENE = "camera";
+/** Privacy screen ("be right back"): hides everything that is shared. */
+export const BRB_SCENE = "brb";
+/** Cross-fade length when switching scenes, like OBS's default "Fade" transition. */
+const FADE_MS = 300;
+
 export class RecordingSession {
   private opts: RecorderOptions;
   private sources: MediaStream[] = [];
-  private screenVideo?: HTMLVideoElement;
+  private screens: ScreenSource[] = [];
+  private screenCount = 0;
+  private active = "";
+  private prev?: string;
+  private fadeStart = 0;
   private camVideo?: HTMLVideoElement;
+  private camStream?: MediaStream;
   private ctx2d?: CanvasRenderingContext2D;
   private stopTicker?: () => void;
   private audioCtx?: AudioContext;
+  private audioDest?: MediaStreamAudioDestinationNode;
+  private micGain?: GainNode;
+  private systemBus?: GainNode;
+  private micAnalyser?: AnalyserNode;
+  private systemAnalyser?: AnalyserNode;
+  private levelBuf?: Float32Array<ArrayBuffer>;
   private recorder?: MediaRecorder;
   private chunks: Blob[] = [];
   private stopped?: Promise<Blob>;
@@ -177,15 +266,83 @@ export class RecordingSession {
   private pausedAt = 0;
   private pausedTotal = 0;
   private cleanedUp = false;
+  private logoImg?: HTMLImageElement;
+  private logoSrc = "";
+  private strokes: Stroke[] = [];
+  private drawingStroke?: Stroke;
+  private autoFade = true;
 
   output?: MediaStream;
   width = 0;
   height = 0;
-  /** Called when a source ends on its own (e.g. the browser's "Stop sharing" button). */
+  /** Called when recording can't continue (the last shared screen or the camera was closed). */
   onSourceEnded?: () => void;
+  /** Called when scenes are added, removed or switched. */
+  onScenesChange?: () => void;
 
   constructor(opts: RecorderOptions) {
     this.opts = { ...opts, overlay: { ...opts.overlay } };
+    this.loadLogo();
+  }
+
+  /** Change the title banner / logo / privacy text, live. */
+  updateDecorations(d: Decorations) {
+    this.opts.decorations = d;
+    this.loadLogo();
+  }
+
+  private loadLogo() {
+    const src = this.opts.decorations.logo.src;
+    if (src === this.logoSrc) return;
+    this.logoSrc = src;
+    this.logoImg = undefined;
+    if (!src) return;
+    const img = new Image();
+    img.onload = () => {
+      if (this.logoSrc === src) this.logoImg = img;
+    };
+    img.src = src;
+  }
+
+  // ------------------------------------------------------------------ drawing (pen / highlighter)
+
+  /** Start a stroke at (x, y), given as fractions of the frame. */
+  beginStroke(tool: PenTool, color: string, x: number, y: number) {
+    this.drawingStroke = { tool, color, points: [x, y] };
+    this.strokes.push(this.drawingStroke);
+  }
+
+  extendStroke(x: number, y: number) {
+    const st = this.drawingStroke;
+    if (!st) return;
+    const n = st.points.length;
+    // skip sub-pixel moves
+    if (Math.abs(st.points[n - 2] - x) + Math.abs(st.points[n - 1] - y) < 0.0015) return;
+    st.points.push(x, y);
+  }
+
+  endStroke() {
+    if (this.drawingStroke) this.drawingStroke.doneAt = performance.now();
+    this.drawingStroke = undefined;
+  }
+
+  undoStroke() {
+    this.strokes.pop();
+    this.drawingStroke = undefined;
+  }
+
+  clearStrokes() {
+    this.strokes = [];
+    this.drawingStroke = undefined;
+  }
+
+  /** When on, each drawing disappears a few seconds after you finish it. */
+  setAutoFade(on: boolean) {
+    this.autoFade = on;
+    if (on) {
+      const now = performance.now();
+      for (const st of this.strokes) if (st.doneAt) st.doneAt = now;
+    }
   }
 
   get state(): RecordingState | "idle" {
@@ -197,36 +354,201 @@ export class RecordingSession {
     this.opts.overlay = { ...overlay };
   }
 
+  // ------------------------------------------------------------------ scenes
+
+  /** Scenes you can switch between. Empty in camera-only mode (nothing to switch). */
+  getScenes(): SceneInfo[] {
+    const removable = this.screens.length > 1 || this.opts.mode === "camera";
+    const list: SceneInfo[] = this.screens.map((s) => ({
+      id: s.id,
+      label: s.label,
+      kind: "screen",
+      stream: s.stream,
+      removable,
+    }));
+    if (this.camStream) {
+      list.push({ id: CAMERA_SCENE, label: "Camera", kind: "camera", stream: this.camStream, removable: false });
+    }
+    return list;
+  }
+
+  get activeScene(): string {
+    return this.active;
+  }
+
+  /** Switch the live scene (with a short cross-fade). The recording keeps running. */
+  setActiveScene(id: string) {
+    if (id === this.active || this.cleanedUp) return;
+    const valid =
+      id === BRB_SCENE ? !!this.ctx2d : id === CAMERA_SCENE ? !!this.camVideo : this.screens.some((s) => s.id === id);
+    if (!valid) return;
+    this.prev = this.active;
+    this.fadeStart = performance.now();
+    this.active = id;
+    // A screen's audio follows its picture; other scenes keep the last screen's audio.
+    if (id !== CAMERA_SCENE && id !== BRB_SCENE) this.routeScreenAudio(id);
+    this.onScenesChange?.();
+  }
+
+  /**
+   * Share another screen, window or tab and switch to it. Must be called from a click
+   * (the browser shows its picker). The new source stays available as a scene.
+   */
+  async addScreen(): Promise<void> {
+    if (this.cleanedUp || !this.ctx2d) throw new Error("Not recording");
+    const src = await this.captureScreen("any");
+    if (this.cleanedUp) {
+      this.disposeScreen(src);
+      return;
+    }
+    this.screens.push(src);
+    this.setActiveScene(src.id);
+    this.onScenesChange?.();
+  }
+
+  /**
+   * Stop sharing one source. In screen modes the last shared screen can't be removed (stop the
+   * recording instead); in camera mode, screens are extras and the camera takes over.
+   */
+  removeScreen(id: string) {
+    const src = this.screens.find((s) => s.id === id);
+    const cameraMode = this.opts.mode === "camera";
+    if (!src || (this.screens.length < 2 && !cameraMode)) return;
+    this.screens = this.screens.filter((s) => s !== src);
+    if (this.active === id) {
+      const next = this.screens[this.screens.length - 1];
+      this.setActiveScene(next ? next.id : CAMERA_SCENE);
+    }
+    if (this.prev === id) this.prev = undefined;
+    this.disposeScreen(src);
+    this.onScenesChange?.();
+  }
+
+  private handleScreenEnded(id: string) {
+    if (this.cleanedUp || !this.screens.some((s) => s.id === id)) return;
+    if (this.screens.length < 2 && this.opts.mode !== "camera") {
+      this.onSourceEnded?.(); // browser's "Stop sharing" on the only screen = stop recording
+      return;
+    }
+    this.removeScreen(id);
+  }
+
+  private async captureScreen(surface: DisplaySurface): Promise<ScreenSource> {
+    const { fps } = this.opts;
+    const res = RESOLUTIONS[this.opts.resolution];
+    const video: MediaTrackConstraints & { displaySurface?: string } = {
+      frameRate: { ideal: fps, max: fps },
+      width: { ideal: res.w, max: res.w },
+      height: { ideal: res.h, max: res.h },
+    };
+    if (surface !== "any") video.displaySurface = surface;
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video,
+      audio: this.opts.systemAudio,
+      selfBrowserSurface: "exclude",
+      surfaceSwitching: "include",
+      systemAudio: this.opts.systemAudio ? "include" : "exclude",
+    } as DisplayMediaStreamOptions);
+    const track = stream.getVideoTracks()[0];
+    const n = ++this.screenCount;
+    const kind = (track?.getSettings() as { displaySurface?: string } | undefined)?.displaySurface;
+    const label = kind === "window" ? `Window ${n}` : kind === "browser" ? `Tab ${n}` : `Screen ${n}`;
+    let video2: HTMLVideoElement;
+    try {
+      video2 = await streamToVideo(stream);
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+    const src: ScreenSource = { id: `screen-${n}`, label, stream, video: video2 };
+    track?.addEventListener("ended", () => this.handleScreenEnded(src.id));
+    const audio = stream.getAudioTracks();
+    if (this.audioCtx && this.systemBus && audio.length) {
+      src.gain = this.audioCtx.createGain();
+      src.gain.gain.value = 0;
+      this.audioCtx.createMediaStreamSource(new MediaStream(audio)).connect(src.gain).connect(this.systemBus);
+    }
+    return src;
+  }
+
+  private disposeScreen(src: ScreenSource) {
+    src.stream.getTracks().forEach((t) => t.stop());
+    src.gain?.disconnect();
+    src.video.srcObject = null;
+  }
+
+  private routeScreenAudio(activeId: string) {
+    const now = this.audioCtx?.currentTime ?? 0;
+    for (const s of this.screens) s.gain?.gain.setTargetAtTime(s.id === activeId ? 1 : 0, now, 0.05);
+  }
+
+  // ------------------------------------------------------------------ audio mixer
+
+  /** Microphone volume, 0 = muted, 1 = normal, up to 2 = boosted. */
+  setMicVolume(v: number) {
+    if (this.micGain && this.audioCtx) this.micGain.gain.setTargetAtTime(v, this.audioCtx.currentTime, 0.02);
+  }
+
+  /** System / tab audio volume, 0 = muted, 1 = normal, up to 2 = boosted. */
+  setSystemVolume(v: number) {
+    if (this.systemBus && this.audioCtx) this.systemBus.gain.setTargetAtTime(v, this.audioCtx.currentTime, 0.02);
+  }
+
+  /** Current levels after the volume sliders, 0..1 (null when that input isn't recorded). */
+  getLevels(): AudioLevels {
+    return {
+      mic: this.opts.mic ? this.level(this.micAnalyser) : null,
+      system: this.opts.systemAudio && this.opts.mode !== "camera" ? this.level(this.systemAnalyser) : null,
+    };
+  }
+
+  private level(a?: AnalyserNode): number {
+    if (!a) return 0;
+    if (!this.levelBuf || this.levelBuf.length !== a.fftSize) this.levelBuf = new Float32Array(a.fftSize);
+    a.getFloatTimeDomainData(this.levelBuf);
+    let sum = 0;
+    for (const v of this.levelBuf) sum += v * v;
+    const db = 20 * Math.log10(Math.sqrt(sum / this.levelBuf.length) + 1e-9);
+    return Math.min(1, Math.max(0, (db + 60) / 60)); // -60 dB .. 0 dB
+  }
+
+  private buildAudioGraph() {
+    const ctx = new AudioContext();
+    this.audioCtx = ctx;
+    const dest = ctx.createMediaStreamDestination();
+    this.audioDest = dest;
+    const bus = (): [GainNode, AnalyserNode] => {
+      const g = ctx.createGain();
+      const a = ctx.createAnalyser();
+      a.fftSize = 1024;
+      g.connect(dest);
+      g.connect(a);
+      return [g, a];
+    };
+    [this.micGain, this.micAnalyser] = bus();
+    [this.systemBus, this.systemAnalyser] = bus();
+  }
+
+  // ------------------------------------------------------------------ setup
+
   /** Ask for permissions and build the output stream. Returns a stream for live preview. */
   async prepare(): Promise<MediaStream> {
     const { mode, fps, resolution } = this.opts;
     const res = RESOLUTIONS[resolution];
     try {
-      let screen: MediaStream | undefined;
-      let cam: MediaStream | undefined;
-      let mic: MediaStream | undefined;
+      // Every audio input goes through one mixer, so sources added later can join it
+      if (this.opts.mic || this.opts.systemAudio) this.buildAudioGraph();
 
       if (mode !== "camera") {
-        const video: MediaTrackConstraints & { displaySurface?: string } = {
-          frameRate: { ideal: fps, max: fps },
-          width: { ideal: res.w, max: res.w },
-          height: { ideal: res.h, max: res.h },
-        };
-        if (this.opts.displaySurface !== "any") video.displaySurface = this.opts.displaySurface;
-        screen = await navigator.mediaDevices.getDisplayMedia({
-          video,
-          audio: this.opts.systemAudio,
-          selfBrowserSurface: "exclude",
-          surfaceSwitching: "include",
-          systemAudio: this.opts.systemAudio ? "include" : "exclude",
-        } as DisplayMediaStreamOptions);
-        this.sources.push(screen);
-        screen.getVideoTracks()[0]?.addEventListener("ended", () => this.onSourceEnded?.());
+        const first = await this.captureScreen(this.opts.displaySurface);
+        this.screens.push(first);
+        this.active = first.id;
+        if (first.gain) first.gain.gain.value = 1;
       }
 
       if (mode !== "screen") {
         const camRes = mode === "camera" ? res : RESOLUTIONS["720p"];
-        cam = await navigator.mediaDevices.getUserMedia({
+        const cam = await navigator.mediaDevices.getUserMedia({
           video: {
             deviceId: this.opts.cameraDeviceId ? { exact: this.opts.cameraDeviceId } : undefined,
             width: { ideal: camRes.w },
@@ -235,11 +557,13 @@ export class RecordingSession {
           },
         });
         this.sources.push(cam);
+        this.camStream = cam;
         cam.getVideoTracks()[0]?.addEventListener("ended", () => this.onSourceEnded?.());
+        if (mode === "camera") this.active = CAMERA_SCENE;
       }
 
       if (this.opts.mic) {
-        mic = await navigator.mediaDevices.getUserMedia({
+        const mic = await navigator.mediaDevices.getUserMedia({
           audio: {
             deviceId: this.opts.micDeviceId ? { exact: this.opts.micDeviceId } : undefined,
             echoCancellation: true,
@@ -248,20 +572,15 @@ export class RecordingSession {
           },
         });
         this.sources.push(mic);
+        if (this.audioCtx && this.micGain) this.audioCtx.createMediaStreamSource(mic).connect(this.micGain);
       }
 
       // ---- video ----
+      // Everything goes through a canvas, so sources can be switched and overlays / drawings added.
       let videoTrack: MediaStreamTrack;
-      const needsCanvas = mode === "screen_camera" || (mode === "camera" && this.opts.overlay.mirror);
-      if (!needsCanvas) {
-        videoTrack = (screen ?? cam)!.getVideoTracks()[0];
-        const s = videoTrack.getSettings();
-        this.width = s.width ?? 0;
-        this.height = s.height ?? 0;
-      } else {
-        if (screen) this.screenVideo = await streamToVideo(screen);
-        if (cam) this.camVideo = await streamToVideo(cam);
-        const base = (this.screenVideo ?? this.camVideo)!;
+      {
+        if (this.camStream) this.camVideo = await streamToVideo(this.camStream);
+        const base = (this.screens[0]?.video ?? this.camVideo)!;
         this.width = even(base.videoWidth || res.w);
         this.height = even(base.videoHeight || res.h);
         const canvas = document.createElement("canvas");
@@ -274,18 +593,8 @@ export class RecordingSession {
       }
 
       // ---- audio ----
-      const audioTracks = [...(screen?.getAudioTracks() ?? []), ...(mic?.getAudioTracks() ?? [])];
-      let audioTrack: MediaStreamTrack | undefined;
-      if (audioTracks.length === 1) {
-        audioTrack = audioTracks[0];
-      } else if (audioTracks.length > 1) {
-        this.audioCtx = new AudioContext();
-        const dest = this.audioCtx.createMediaStreamDestination();
-        for (const t of audioTracks) {
-          this.audioCtx.createMediaStreamSource(new MediaStream([t])).connect(dest);
-        }
-        audioTrack = dest.stream.getAudioTracks()[0];
-      }
+      const audioTrack = this.audioDest?.stream.getAudioTracks()[0];
+      void this.audioCtx?.resume();
 
       this.output = new MediaStream(audioTrack ? [videoTrack, audioTrack] : [videoTrack]);
       return this.output;
@@ -295,51 +604,213 @@ export class RecordingSession {
     }
   }
 
-  private draw = () => {
-    const ctx = this.ctx2d;
-    if (!ctx) return;
+  // ------------------------------------------------------------------ compositor
+
+  private sceneVideo(id: string | undefined): HTMLVideoElement | undefined {
+    if (!id || id === BRB_SCENE) return undefined;
+    const v = id === CAMERA_SCENE ? this.camVideo : this.screens.find((s) => s.id === id)?.video;
+    return v && v.videoWidth ? v : undefined;
+  }
+
+  /** Paint one scene over the whole frame (opaque, so it cross-fades cleanly). */
+  private drawScene(ctx: CanvasRenderingContext2D, id: string) {
+    const W = this.width;
+    const H = this.height;
+    if (id === BRB_SCENE) {
+      this.drawPrivacy(ctx);
+      return;
+    }
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, W, H);
+    const v = this.sceneVideo(id);
+    if (!v) return;
+    if (id === CAMERA_SCENE) {
+      drawFrame(ctx, v, coverCrop(v.videoWidth, v.videoHeight, W / H), 0, 0, W, H, this.opts.overlay.mirror);
+    } else {
+      // Fit inside the frame (windows can change size, screens can differ in size)
+      const s = Math.min(W / v.videoWidth, H / v.videoHeight);
+      const dw = v.videoWidth * s;
+      const dh = v.videoHeight * s;
+      ctx.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    }
+  }
+
+  private drawBubble(ctx: CanvasRenderingContext2D, cv: HTMLVideoElement) {
     const W = this.width;
     const H = this.height;
     const o = this.opts.overlay;
-    ctx.fillStyle = "#000";
-    ctx.fillRect(0, 0, W, H);
+    const aspect = overlayAspect(o.shape);
+    const w = Math.round(W * OVERLAY_SIZE[o.size]);
+    const h = Math.round(w / aspect);
+    // free position (centre), kept fully inside the frame
+    const x = Math.round(Math.min(Math.max(o.x * W - w / 2, 0), W - w));
+    const y = Math.round(Math.min(Math.max(o.y * H - h / 2, 0), H - h));
 
-    const sv = this.screenVideo;
-    const cv = this.camVideo;
+    ctx.save();
+    ctx.beginPath();
+    if (o.shape === "circle") ctx.arc(x + w / 2, y + h / 2, w / 2, 0, Math.PI * 2);
+    else if (o.shape === "rounded") ctx.roundRect(x, y, w, h, w * 0.08);
+    else ctx.rect(x, y, w, h);
+    ctx.save();
+    ctx.clip();
+    drawFrame(ctx, cv, coverCrop(cv.videoWidth, cv.videoHeight, aspect), x, y, w, h, o.mirror);
+    ctx.restore();
+    ctx.lineWidth = Math.max(2, w * 0.012);
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.stroke();
+    ctx.restore();
+  }
 
-    if (sv && sv.videoWidth) {
-      // Fit the screen inside the canvas (window shares can change size mid-recording)
-      const s = Math.min(W / sv.videoWidth, H / sv.videoHeight);
-      const dw = sv.videoWidth * s;
-      const dh = sv.videoHeight * s;
-      ctx.drawImage(sv, (W - dw) / 2, (H - dh) / 2, dw, dh);
-
-      if (cv && cv.videoWidth && o.visible) {
-        const aspect = overlayAspect(o.shape);
-        const w = Math.round(W * OVERLAY_SIZE[o.size]);
-        const h = Math.round(w / aspect);
-        // free position (centre), kept fully inside the frame
-        const x = Math.round(Math.min(Math.max(o.x * W - w / 2, 0), W - w));
-        const y = Math.round(Math.min(Math.max(o.y * H - h / 2, 0), H - h));
-
-        ctx.save();
-        ctx.beginPath();
-        if (o.shape === "circle") ctx.arc(x + w / 2, y + h / 2, w / 2, 0, Math.PI * 2);
-        else if (o.shape === "rounded") ctx.roundRect(x, y, w, h, w * 0.08);
-        else ctx.rect(x, y, w, h);
-        ctx.save();
-        ctx.clip();
-        drawFrame(ctx, cv, coverCrop(cv.videoWidth, cv.videoHeight, aspect), x, y, w, h, o.mirror);
-        ctx.restore();
-        ctx.lineWidth = Math.max(2, w * 0.012);
-        ctx.strokeStyle = "rgba(255,255,255,0.9)";
-        ctx.stroke();
-        ctx.restore();
-      }
-    } else if (cv && cv.videoWidth) {
-      drawFrame(ctx, cv, coverCrop(cv.videoWidth, cv.videoHeight, W / H), 0, 0, W, H, o.mirror);
+  private draw = () => {
+    const ctx = this.ctx2d;
+    if (!ctx) return;
+    let t = 1;
+    if (this.prev !== undefined) {
+      t = Math.min(1, (performance.now() - this.fadeStart) / FADE_MS);
+      if (t >= 1 || (this.prev !== BRB_SCENE && !this.sceneVideo(this.prev))) this.prev = undefined;
     }
+
+    if (this.prev !== undefined) {
+      this.drawScene(ctx, this.prev);
+      ctx.globalAlpha = t;
+    }
+    this.drawScene(ctx, this.active);
+    ctx.globalAlpha = 1;
+
+    // Camera bubble over screen scenes (fades in/out with a switch to/from the camera scene)
+    const cv = this.camVideo;
+    const isScreen = (id?: string) => !!id && id !== CAMERA_SCENE && id !== BRB_SCENE;
+    if (cv && cv.videoWidth && this.opts.overlay.visible && this.screens.length) {
+      const nowScreen = isScreen(this.active);
+      const wasScreen = isScreen(this.prev);
+      let alpha: number;
+      if (this.prev === undefined) alpha = nowScreen ? 1 : 0;
+      else if (nowScreen) alpha = wasScreen ? 1 : t;
+      else alpha = wasScreen ? 1 - t : 0;
+      if (alpha > 0) {
+        ctx.globalAlpha = alpha;
+        this.drawBubble(ctx, cv);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    const d = this.opts.decorations;
+    if (this.active !== BRB_SCENE) {
+      this.drawStrokes(ctx);
+      if (d.title.enabled && d.title.text.trim()) this.drawTitle(ctx);
+    }
+    if (d.logo.enabled && this.logoImg) this.drawLogo(ctx, this.logoImg);
   };
+
+  private drawPrivacy(ctx: CanvasRenderingContext2D) {
+    const W = this.width;
+    const H = this.height;
+    const g = ctx.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, "#1c2232");
+    g.addColorStop(1, "#0b0d12");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    const text = this.opts.decorations.brbText.trim() || "Be right back";
+    let size = H * 0.075;
+    ctx.font = `700 ${size}px ${FONT}`;
+    const tw = ctx.measureText(text).width;
+    if (tw > W * 0.85) {
+      size *= (W * 0.85) / tw;
+      ctx.font = `700 ${size}px ${FONT}`;
+    }
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, W / 2, H / 2);
+    ctx.fillStyle = BRAND;
+    const bar = Math.min(W * 0.12, ctx.measureText(text).width);
+    ctx.fillRect((W - bar) / 2, H / 2 + size * 0.75, bar, Math.max(3, H * 0.006));
+    ctx.textAlign = "start";
+    ctx.textBaseline = "alphabetic";
+  }
+
+  private drawStrokes(ctx: CanvasRenderingContext2D) {
+    if (!this.strokes.length) return;
+    const W = this.width;
+    const H = this.height;
+    const now = performance.now();
+    if (this.autoFade) {
+      this.strokes = this.strokes.filter((st) => !st.doneAt || now - st.doneAt < STROKE_LIFE_MS + STROKE_FADE_OUT_MS);
+    }
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (const st of this.strokes) {
+      let alpha = st.tool === "highlighter" ? 0.38 : 1;
+      if (this.autoFade && st.doneAt) {
+        const age = now - st.doneAt;
+        if (age > STROKE_LIFE_MS) alpha *= Math.max(0, 1 - (age - STROKE_LIFE_MS) / STROKE_FADE_OUT_MS);
+      }
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = st.tool === "highlighter" ? H * 0.032 : Math.max(3, H * 0.0065);
+      const p = st.points;
+      ctx.beginPath();
+      ctx.moveTo(p[0] * W, p[1] * H);
+      if (p.length === 2) ctx.lineTo(p[0] * W + 0.1, p[1] * H); // a dot
+      for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i] * W, p[i + 1] * H);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawTitle(ctx: CanvasRenderingContext2D) {
+    const W = this.width;
+    const H = this.height;
+    const t = this.opts.decorations.title;
+    const titleSize = Math.round(H * 0.042);
+    const subSize = Math.round(H * 0.028);
+    const pad = Math.round(H * 0.022);
+    const accent = Math.max(4, Math.round(H * 0.008));
+    const sub = t.subtitle.trim();
+    ctx.save();
+    ctx.textBaseline = "top";
+    ctx.font = `700 ${titleSize}px ${FONT}`;
+    const tw = ctx.measureText(t.text).width;
+    ctx.font = `400 ${subSize}px ${FONT}`;
+    const sw = sub ? ctx.measureText(sub).width : 0;
+    const boxW = Math.min(W * 0.9, Math.max(tw, sw) + pad * 2 + accent);
+    const boxH = pad * 2 + titleSize * 1.25 + (sub ? subSize * 1.35 : 0);
+    const x = t.position === "bottom-center" ? (W - boxW) / 2 : W * 0.03;
+    const y = t.position === "top-left" ? H * 0.05 : H - H * 0.06 - boxH;
+    ctx.fillStyle = "rgba(10, 12, 18, 0.82)";
+    ctx.beginPath();
+    ctx.roundRect(x, y, boxW, boxH, H * 0.01);
+    ctx.fill();
+    ctx.fillStyle = BRAND;
+    ctx.fillRect(x, y, accent, boxH);
+    const maxText = boxW - pad * 2 - accent;
+    ctx.fillStyle = "#fff";
+    ctx.font = `700 ${titleSize}px ${FONT}`;
+    ctx.fillText(t.text, x + accent + pad, y + pad, maxText);
+    if (sub) {
+      ctx.fillStyle = "#c9ced8";
+      ctx.font = `400 ${subSize}px ${FONT}`;
+      ctx.fillText(sub, x + accent + pad, y + pad + titleSize * 1.25, maxText);
+    }
+    ctx.restore();
+  }
+
+  private drawLogo(ctx: CanvasRenderingContext2D, img: HTMLImageElement) {
+    const W = this.width;
+    const H = this.height;
+    const l = this.opts.decorations.logo;
+    const w = W * l.size;
+    const h = (w * img.naturalHeight) / (img.naturalWidth || 1);
+    const m = W * 0.025;
+    const x = l.corner.endsWith("left") ? m : W - m - w;
+    const y = l.corner.startsWith("top") ? m : H - m - h;
+    ctx.globalAlpha = l.opacity;
+    ctx.drawImage(img, x, y, w, h);
+    ctx.globalAlpha = 1;
+  }
+
+  // ------------------------------------------------------------------ recording
 
   start() {
     if (!this.output) throw new Error("Call prepare() first");
@@ -422,10 +893,9 @@ export class RecordingSession {
     this.stopTicker?.();
     this.output?.getTracks().forEach((t) => t.stop());
     this.sources.forEach((s) => s.getTracks().forEach((t) => t.stop()));
+    this.screens.forEach((s) => this.disposeScreen(s));
     this.audioCtx?.close().catch(() => {});
-    for (const v of [this.screenVideo, this.camVideo]) {
-      if (v) v.srcObject = null;
-    }
+    if (this.camVideo) this.camVideo.srcObject = null;
     this.ctx2d = undefined;
   }
 }

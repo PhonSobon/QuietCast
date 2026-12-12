@@ -131,6 +131,12 @@ export default function ReviewPanel({
           <button className="btn btn-secondary w-full" onClick={download}>
             <DownloadIcon /> Download to computer
           </button>
+          {ext === "webm" && (
+            <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              This browser recorded WebM, which Telegram and phones often can&apos;t play. Save it to the library to get
+              an MP4 that plays everywhere (made automatically).
+            </p>
+          )}
 
           {upload.status === "idle" && (
             <>

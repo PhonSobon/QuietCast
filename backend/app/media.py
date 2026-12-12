@@ -61,26 +61,47 @@ def make_thumbnail(rec_id: str, filename: str) -> None:
             conn.execute("UPDATE recordings SET has_thumbnail = 1 WHERE id = ?", (rec_id,))
 
 
+def _video_codec(src: Path) -> str:
+    """Name of the first video stream's codec (e.g. 'h264', 'vp9'), or '' if unknown."""
+    _, err = _ffmpeg(["-i", str(src)])  # no output file: ffmpeg prints the stream info and exits
+    for line in err.splitlines():
+        if "Video:" in line:
+            return line.split("Video:", 1)[1].strip().split()[0].rstrip(",")
+    return ""
+
+
 def convert_to_mp4(rec_id: str, filename: str) -> None:
-    """Convert to MP4. Uses the noise-removed version when one exists."""
+    """
+    Make a share-ready MP4 (H.264 + AAC, faststart) that plays everywhere:
+    Telegram, WhatsApp, phones, PowerPoint. Uses the noise-removed version when one exists.
+
+    Browser recordings are WebM, or fragmented MP4 without a duration; both fail on many
+    phones and in Telegram. H.264 input is remuxed (fast, no quality loss); anything else
+    is re-encoded.
+    """
     with connect() as conn:
         row = row_to_dict(conn.execute("SELECT * FROM recordings WHERE id = ?", (rec_id,)).fetchone())
     if not row:
         return
     source = row["denoised_filename"] or filename
     src = VIDEOS_DIR / source
-    out_name = f"{Path(filename).stem}.mp4"
+    # never the same path as an uploaded .mp4 original
+    out_name = f"{Path(filename).stem}_share.mp4"
     dst = VIDEOS_DIR / out_name
-    ok = _run([
-        "-i", str(src),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        # H.264 needs even dimensions
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:a", "aac", "-b:a", "160k",
-        "-movflags", "+faststart",
-        str(dst),
-    ])
+    common = ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+    ok = False
+    if _video_codec(src) == "h264":
+        ok = _run(["-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", *common, str(dst)])
+    if not ok:
+        ok = _run([
+            "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            # H.264 needs even dimensions
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            *common,
+            str(dst),
+        ])
     with connect() as conn:
         if ok and dst.exists():
             conn.execute(
@@ -88,6 +109,7 @@ def convert_to_mp4(rec_id: str, filename: str) -> None:
                 (out_name, rec_id),
             )
         else:
+            dst.unlink(missing_ok=True)
             conn.execute("UPDATE recordings SET convert_status = 'failed' WHERE id = ?", (rec_id,))
 
 
@@ -174,8 +196,9 @@ def denoise_recording(rec_id: str, filename: str) -> None:
     # An MP4 made from the noisy original is now stale
     with connect() as conn:
         row = row_to_dict(conn.execute("SELECT * FROM recordings WHERE id = ?", (rec_id,)).fetchone())
-        if row and row["mp4_filename"] and row["mp4_filename"] != row["filename"]:
-            (VIDEOS_DIR / row["mp4_filename"]).unlink(missing_ok=True)
+        if row and row["mp4_filename"]:
+            if row["mp4_filename"] != row["filename"]:
+                (VIDEOS_DIR / row["mp4_filename"]).unlink(missing_ok=True)
             conn.execute(
                 "UPDATE recordings SET mp4_filename = NULL, convert_status = 'none' WHERE id = ?", (rec_id,)
             )
@@ -286,3 +309,54 @@ def denoise_then_transcribe(rec_id: str, filename: str) -> None:
     """Clean the audio first, then transcribe the clean version (better accuracy)."""
     denoise_recording(rec_id, filename)
     transcribe_recording(rec_id)
+
+
+def _set_converting(rec_id: str) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE recordings SET convert_status = 'processing' WHERE id = ?", (rec_id,))
+
+
+def denoise_then_convert(rec_id: str, filename: str) -> None:
+    """Clean the audio, then rebuild the share-ready MP4 from the clean version."""
+    denoise_recording(rec_id, filename)
+    if FFMPEG:
+        _set_converting(rec_id)
+        convert_to_mp4(rec_id, filename)
+
+
+def process_new_recording(rec_id: str, filename: str, denoise: bool, transcribe: bool) -> None:
+    """After upload: optional noise removal -> share-ready MP4 -> optional subtitles."""
+    if denoise:
+        denoise_recording(rec_id, filename)
+    if FFMPEG:
+        _set_converting(rec_id)  # denoising may have reset it
+        convert_to_mp4(rec_id, filename)
+    if transcribe:
+        transcribe_recording(rec_id)
+
+
+# ------------------------------------------------------------------ trim
+
+def trim_recording(rec_id: str, source: str, out_name: str, start: float, end: float) -> None:
+    """Cut [start, end] seconds out of `source` into a new share-ready MP4 (frame-accurate re-encode)."""
+    src = VIDEOS_DIR / source
+    dst = VIDEOS_DIR / out_name
+    ok = _run([
+        "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+        str(dst),
+    ])
+    with connect() as conn:
+        if ok and dst.exists():
+            conn.execute(
+                "UPDATE recordings SET mp4_filename = ?, convert_status = 'done', size_bytes = ? WHERE id = ?",
+                (out_name, dst.stat().st_size, rec_id),
+            )
+        else:
+            dst.unlink(missing_ok=True)
+            conn.execute("UPDATE recordings SET convert_status = 'failed' WHERE id = ?", (rec_id,))
+    if ok:
+        make_thumbnail(rec_id, out_name)

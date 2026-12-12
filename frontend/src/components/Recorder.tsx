@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import LiveVideo from "./LiveVideo";
+import { AudioMixer, DEFAULT_MIXER, DrawToolbar, type MixerState, PEN_COLORS, ScenesPanel } from "./LiveControls";
 import MicMeter from "./MicMeter";
 import ReviewPanel, { type ReviewResult } from "./ReviewPanel";
 import {
   CameraIcon,
   CaptionsIcon,
+  EyeOffIcon,
+  TypeIcon,
   MonitorIcon,
   MoveIcon,
   PauseIcon,
@@ -15,7 +18,7 @@ import {
   StatusDot,
   StopIcon,
 } from "./icons";
-import { Row, Segmented, Tabs, Toggle } from "./ui";
+import { Field, Row, Segmented, Tabs, Toggle } from "./ui";
 import { type Health, health } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
 import {
@@ -23,7 +26,10 @@ import {
   type Mode,
   OVERLAY_SIZE,
   type OverlayOptions,
+  BRB_SCENE,
+  type PenTool,
   RecordingSession,
+  type SceneInfo,
   overlayAspect,
   describeMediaError,
   getSupportedFormats,
@@ -34,10 +40,10 @@ import { type Settings, useSettings } from "@/lib/settings";
 
 type Phase = "setup" | "preparing" | "countdown" | "recording" | "paused" | "review";
 
-type Tab = "video" | "camera" | "audio" | "more";
+type Tab = "video" | "camera" | "audio" | "overlays" | "more";
 
 export default function Recorder() {
-  const { settings, update, updateOverlay } = useSettings();
+  const { settings, update, updateOverlay, updateDecorations } = useSettings();
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
@@ -58,6 +64,15 @@ export default function Recorder() {
   const [transcriber, setTranscriber] = useState<Health["transcriber"] | null>(null);
   const [liveAspect, setLiveAspect] = useState(16 / 9);
   const [tab, setTab] = useState<Tab>("video");
+  const [scenes, setScenes] = useState<SceneInfo[]>([]);
+  const [activeScene, setActiveScene] = useState("");
+  const [addingScreen, setAddingScreen] = useState(false);
+  const [mixer, setMixer] = useState<MixerState>(DEFAULT_MIXER);
+  const [penTool, setPenTool] = useState<PenTool | null>(null);
+  const [penColor, setPenColor] = useState<string>(PEN_COLORS[0]);
+  const [autoFade, setAutoFade] = useState(true);
+  /** The scene to return to when the privacy screen is turned off. */
+  const lastSceneRef = useRef("");
 
   const sessionRef = useRef<RecordingSession | null>(null);
   const finishingRef = useRef(false);
@@ -183,6 +198,8 @@ export default function Recorder() {
       sessionRef.current = null;
       finishingRef.current = false;
       setLiveStream(null);
+      setScenes([]);
+      setPenTool(null);
     }
   }, []);
 
@@ -219,11 +236,22 @@ export default function Recorder() {
       cameraDeviceId: st.cameraDeviceId || undefined,
       mimeType: fmt?.mimeType ?? "",
       overlay: st.overlay,
+      decorations: st.decorations,
     });
     sessionRef.current = session;
     session.onSourceEnded = () => void finish();
+    const syncScenes = () => {
+      if (sessionRef.current !== session) return;
+      setScenes(session.getScenes());
+      setActiveScene(session.activeScene);
+    };
+    session.onScenesChange = syncScenes;
+    setMixer(DEFAULT_MIXER);
+    setPenTool(null);
+    session.setAutoFade(autoFade);
     try {
       const out = await session.prepare();
+      syncScenes();
       setLiveAspect(session.width && session.height ? session.width / session.height : 16 / 9);
       setLiveStream(out);
     } catch (e) {
@@ -270,6 +298,64 @@ export default function Recorder() {
     sessionRef.current?.updateOverlay(settings.overlay);
   }, [settings.overlay]);
 
+  // audio mixer -> session
+  useEffect(() => {
+    const s = sessionRef.current;
+    s?.setMicVolume(mixer.micMuted ? 0 : mixer.mic);
+    s?.setSystemVolume(mixer.systemMuted ? 0 : mixer.system);
+  }, [mixer, liveStream]);
+
+  const getLevels = useCallback(() => sessionRef.current?.getLevels() ?? null, []);
+
+  // overlays (title / logo / privacy text) -> session, live
+  useEffect(() => {
+    sessionRef.current?.updateDecorations(settings.decorations);
+  }, [settings.decorations]);
+
+  useEffect(() => {
+    sessionRef.current?.setAutoFade(autoFade);
+  }, [autoFade]);
+
+  useEffect(() => {
+    if (activeScene && activeScene !== BRB_SCENE) lastSceneRef.current = activeScene;
+  }, [activeScene]);
+
+  const toggleBrb = useCallback(() => {
+    const s = sessionRef.current;
+    if (!s) return;
+    if (s.activeScene === BRB_SCENE) {
+      const back = lastSceneRef.current || s.getScenes()[0]?.id;
+      if (back) s.setActiveScene(back);
+    } else {
+      s.setActiveScene(BRB_SCENE);
+    }
+  }, []);
+
+  const pickLogo = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      updateDecorations({ logo: { src: await resizeImage(file, 400), enabled: true } });
+    } catch {
+      setError("That image could not be read. Try a PNG or JPG.");
+    }
+  };
+
+  const selectScene = useCallback((id: string) => sessionRef.current?.setActiveScene(id), []);
+
+  const addScreen = async () => {
+    const s = sessionRef.current;
+    if (!s || addingScreen) return;
+    setAddingScreen(true);
+    try {
+      await s.addScreen();
+    } catch (e) {
+      // closing the browser's picker is not an error
+      if (!(e instanceof DOMException && e.name === "NotAllowedError")) setError(describeMediaError(e));
+    } finally {
+      setAddingScreen(false);
+    }
+  };
+
   // tab title shows the timer (handy when recording another window)
   useEffect(() => {
     const base = "QuietCast";
@@ -306,6 +392,45 @@ export default function Recorder() {
       setPhase("recording");
     }
   };
+
+  // OBS-style hotkeys while recording (work when this window has focus)
+  const hotkeys = useRef({ scenes, togglePause, mode: settings.mode, toggleBrb });
+  hotkeys.current = { scenes, togglePause, mode: settings.mode, toggleBrb };
+  useEffect(() => {
+    if (phase !== "recording" && phase !== "paused" && phase !== "countdown") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.altKey) {
+        setPenTool(null);
+        return;
+      }
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.repeat) return;
+      const h = hotkeys.current;
+      const digit = /^Digit([1-9])$/.exec(e.code);
+      if (digit) {
+        const scene = h.scenes[Number(digit[1]) - 1];
+        if (scene) selectScene(scene.id);
+      } else if (e.code === "KeyM") {
+        setMixer((m) => ({ ...m, micMuted: !m.micMuted }));
+      } else if (e.code === "KeyC" && h.mode === "screen_camera") {
+        updateOverlay({ visible: !settingsRef.current.overlay.visible });
+      } else if (e.code === "KeyP") {
+        h.togglePause();
+      } else if (e.code === "KeyB") {
+        h.toggleBrb();
+      } else if (e.code === "KeyD") {
+        setPenTool((t) => (t === "pen" ? null : "pen"));
+      } else if (e.code === "KeyH") {
+        setPenTool((t) => (t === "highlighter" ? null : "highlighter"));
+      } else if (e.code === "KeyX") {
+        sessionRef.current?.clearStrokes();
+      } else {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [phase, selectScene, updateOverlay]);
 
   const resetToSetup = () => {
     if (result) URL.revokeObjectURL(result.url);
@@ -364,6 +489,15 @@ export default function Recorder() {
           aspect={liveStream ? liveAspect : 16 / 9}
           countdown={countdown}
           onMoveCamera={(x, y) => updateOverlay({ x, y })}
+          pen={
+            penTool && liveStream
+              ? {
+                  begin: (x, y) => sessionRef.current?.beginStroke(penTool, penColor, x, y),
+                  move: (x, y) => sessionRef.current?.extendStroke(x, y),
+                  end: () => sessionRef.current?.endStroke(),
+                }
+              : null
+          }
         />
 
         {error && (
@@ -384,7 +518,7 @@ export default function Recorder() {
             </button>
             <p className="text-sm text-gray-400">
               {usesScreen
-                ? "You'll be asked to choose a screen, window or tab to share."
+                ? "Choose a screen, window or tab to share. While recording you can add more and switch between them."
                 : "Recording from your camera."}
             </p>
           </div>
@@ -429,12 +563,62 @@ export default function Recorder() {
             {settings.mode === "screen_camera" && (
               <button
                 className="btn btn-ghost ml-auto"
+                title="Alt+C"
                 onClick={() => updateOverlay({ visible: !settings.overlay.visible })}
               >
-                {settings.overlay.visible ? "Hide camera" : "Show camera"}
+                {settings.overlay.visible ? "Hide camera bubble" : "Show camera bubble"}
               </button>
             )}
           </div>
+        )}
+
+        {active && (
+          <DrawToolbar
+            tool={penTool}
+            color={penColor}
+            autoFade={autoFade}
+            onTool={setPenTool}
+            onColor={(c) => {
+              setPenColor(c);
+              if (!penTool) setPenTool("pen");
+            }}
+            onAutoFade={setAutoFade}
+            onUndo={() => sessionRef.current?.undoStroke()}
+            onClear={() => sessionRef.current?.clearStrokes()}
+          />
+        )}
+
+        {(active || phase === "countdown") && scenes.length > 0 && (
+          <ScenesPanel
+            scenes={scenes}
+            active={activeScene}
+            mirrorCamera={settings.overlay.mirror}
+            adding={addingScreen}
+            brbActive={activeScene === BRB_SCENE}
+            brbText={settings.decorations.brbText}
+            onSelect={selectScene}
+            onAdd={() => void addScreen()}
+            onRemove={(id) => sessionRef.current?.removeScreen(id)}
+            onToggleBrb={toggleBrb}
+          />
+        )}
+
+        {(active || phase === "countdown") && (
+          <AudioMixer getLevels={getLevels} value={mixer} onChange={(patch) => setMixer((m) => ({ ...m, ...patch }))} />
+        )}
+
+        {active && (
+          <p className="px-1 text-xs text-gray-500">
+            Hotkeys (while this window is focused): <kbd className="font-mono">Alt+1…9</kbd> switch scene ·{" "}
+            <kbd className="font-mono">Alt+P</kbd> pause · <kbd className="font-mono">Alt+M</kbd> mute mic ·{" "}
+            <kbd className="font-mono">Alt+B</kbd> privacy screen · <kbd className="font-mono">Alt+D</kbd> pen ·{" "}
+            <kbd className="font-mono">Alt+H</kbd> highlighter · <kbd className="font-mono">Alt+X</kbd> clear drawings
+            {settings.mode === "screen_camera" && (
+              <>
+                {" "}· <kbd className="font-mono">Alt+C</kbd> camera bubble
+              </>
+            )}
+          </p>
         )}
       </div>
 
@@ -451,6 +635,7 @@ export default function Recorder() {
               label: "Audio",
               badge: (settings.aiDenoise && !!denoiser?.available) || (settings.autoTranscribe && !!transcriber?.available),
             },
+            { id: "overlays", label: "Overlays", badge: settings.decorations.title.enabled || settings.decorations.logo.enabled },
             { id: "more", label: "More" },
           ]}
         />
@@ -564,7 +749,6 @@ export default function Recorder() {
               <Toggle
                 label="Mirror"
                 checked={settings.overlay.mirror}
-                disabled={busy && settings.mode === "camera"}
                 onChange={(mirror) => updateOverlay({ mirror })}
               />
               {settings.mode === "screen_camera" && (
@@ -645,6 +829,143 @@ export default function Recorder() {
                     : transcriber.available
                       ? "Ready (Sota ASR, Khmer + English)"
                       : `Unavailable: ${transcriber.error ?? "unknown error"}`}
+                </p>
+              </div>
+            </>
+          )}
+
+          {currentTab === "overlays" && (
+            <>
+              <p className="text-xs text-gray-500">Drawn on the video. Changes apply live, even while recording.</p>
+              <div className="space-y-2.5">
+                <Toggle
+                  label="Title banner"
+                  icon={<TypeIcon />}
+                  hint="Your name and topic, like a TV lower third."
+                  checked={settings.decorations.title.enabled}
+                  onChange={(enabled) => updateDecorations({ title: { enabled } })}
+                />
+                {settings.decorations.title.enabled && (
+                  <>
+                    <input
+                      className="select khmer"
+                      placeholder="Title, e.g. your name"
+                      maxLength={80}
+                      value={settings.decorations.title.text}
+                      onChange={(e) => updateDecorations({ title: { text: e.target.value } })}
+                    />
+                    <input
+                      className="select khmer"
+                      placeholder="Subtitle (optional), e.g. topic or role"
+                      maxLength={120}
+                      value={settings.decorations.title.subtitle}
+                      onChange={(e) => updateDecorations({ title: { subtitle: e.target.value } })}
+                    />
+                    <Segmented
+                      value={settings.decorations.title.position}
+                      onChange={(position) => updateDecorations({ title: { position } })}
+                      options={[
+                        { value: "bottom-left", label: "Bottom" },
+                        { value: "bottom-center", label: "Center" },
+                        { value: "top-left", label: "Top" },
+                      ]}
+                    />
+                  </>
+                )}
+              </div>
+              <div className="space-y-2.5 border-t border-white/10 pt-3">
+                <Toggle
+                  label="Logo / watermark"
+                  hint="PNG with a transparent background looks best."
+                  checked={settings.decorations.logo.enabled}
+                  onChange={(enabled) => updateDecorations({ logo: { enabled } })}
+                />
+                <div className="flex items-center gap-2">
+                  {settings.decorations.logo.src && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={settings.decorations.logo.src}
+                      alt="Logo preview"
+                      className="h-10 w-10 rounded border border-white/10 bg-white/5 object-contain"
+                    />
+                  )}
+                  <label className="btn btn-secondary cursor-pointer py-1.5 text-xs">
+                    {settings.decorations.logo.src ? "Change image" : "Choose image"}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      className="sr-only"
+                      onChange={(e) => {
+                        void pickLogo(e.target.files?.[0]);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  {settings.decorations.logo.src && (
+                    <button
+                      className="btn btn-ghost py-1.5 text-xs"
+                      onClick={() => updateDecorations({ logo: { src: "", enabled: false } })}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                {settings.decorations.logo.enabled && settings.decorations.logo.src && (
+                  <>
+                    <Row label="Corner">
+                      <select
+                        className="select"
+                        value={settings.decorations.logo.corner}
+                        onChange={(e) =>
+                          updateDecorations({ logo: { corner: e.target.value as Settings["decorations"]["logo"]["corner"] } })
+                        }
+                      >
+                        <option value="top-right">Top right</option>
+                        <option value="top-left">Top left</option>
+                        <option value="bottom-right">Bottom right</option>
+                        <option value="bottom-left">Bottom left</option>
+                      </select>
+                    </Row>
+                    <Row label="Size">
+                      <Segmented
+                        value={settings.decorations.logo.size}
+                        onChange={(size) => updateDecorations({ logo: { size } })}
+                        options={[
+                          { value: 0.08, label: "S" },
+                          { value: 0.12, label: "M" },
+                          { value: 0.18, label: "L" },
+                        ]}
+                      />
+                    </Row>
+                    <Row label="Opacity">
+                      <input
+                        type="range"
+                        min={0.2}
+                        max={1}
+                        step={0.05}
+                        value={settings.decorations.logo.opacity}
+                        onChange={(e) => updateDecorations({ logo: { opacity: Number(e.target.value) } })}
+                        className="w-full accent-[var(--color-brand)]"
+                        aria-label="Logo opacity"
+                      />
+                    </Row>
+                  </>
+                )}
+              </div>
+              <div className="border-t border-white/10 pt-3">
+                <Field label="Privacy screen text">
+                  <div className="flex items-center gap-2">
+                    <EyeOffIcon className="h-4 w-4 text-gray-400" />
+                    <input
+                      className="select khmer"
+                      maxLength={60}
+                      value={settings.decorations.brbText}
+                      onChange={(e) => updateDecorations({ brbText: e.target.value })}
+                    />
+                  </div>
+                </Field>
+                <p className="mt-1.5 text-xs text-gray-500">
+                  While recording, press Alt+B or the Privacy screen button to hide what you share.
                 </p>
               </div>
             </>
@@ -779,6 +1100,7 @@ function Stage({
   aspect,
   countdown,
   onMoveCamera,
+  pen,
 }: {
   phase: Phase;
   settings: Settings;
@@ -787,6 +1109,8 @@ function Stage({
   aspect: number;
   countdown: number;
   onMoveCamera: (x: number, y: number) => void;
+  /** When set, the stage becomes a drawing surface (pen / highlighter). */
+  pen: { begin: (x: number, y: number) => void; move: (x: number, y: number) => void; end: () => void } | null;
 }) {
   const o = settings.overlay;
   const showBubble = settings.mode === "screen_camera" && o.visible && phase !== "review";
@@ -811,6 +1135,8 @@ function Stage({
       {showBubble && (liveStream || camPreview) && (
         <CameraBubble overlay={o} stream={liveStream ? null : camPreview} onMove={onMoveCamera} />
       )}
+
+      {pen && <PenLayer pen={pen} />}
 
       {phase === "countdown" && (
         <div className="pointer-events-none absolute inset-0 grid place-items-center bg-black/60">
@@ -941,4 +1267,59 @@ function CameraBubble({
       </span>
     </div>
   );
+}
+
+/** Transparent layer over the live preview that turns pointer moves into strokes (0..1 coordinates). */
+function PenLayer({
+  pen,
+}: {
+  pen: { begin: (x: number, y: number) => void; move: (x: number, y: number) => void; end: () => void };
+}) {
+  const down = useRef(false);
+  const pos = (e: React.PointerEvent<HTMLDivElement>): [number, number] => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
+  };
+  const finish = () => {
+    if (!down.current) return;
+    down.current = false;
+    pen.end();
+  };
+  return (
+    <div
+      className="absolute inset-0 z-10 cursor-crosshair touch-none"
+      aria-label="Drawing surface"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        down.current = true;
+        pen.begin(...pos(e));
+      }}
+      onPointerMove={(e) => {
+        if (down.current) pen.move(...pos(e));
+      }}
+      onPointerUp={finish}
+      onPointerCancel={finish}
+    />
+  );
+}
+
+/** Downscale a picked image (keeps transparency) so it fits comfortably in settings storage. */
+async function resizeImage(file: File, max: number): Promise<string> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, max / Math.max(img.naturalWidth || max, img.naturalHeight || max));
+    const w = Math.max(1, Math.round((img.naturalWidth || max) * scale));
+    const h = Math.max(1, Math.round((img.naturalHeight || max) * scale));
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    c.getContext("2d")!.drawImage(img, 0, 0, w, h);
+    return c.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }

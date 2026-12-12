@@ -76,6 +76,15 @@ export function convertRecording(id: string) {
   return request<Recording>(`/api/recordings/${id}/convert`, { method: "POST" });
 }
 
+/** Save [start, end] seconds as a NEW recording (share-ready MP4). The original is kept. */
+export function trimRecording(id: string, start: number, end: number) {
+  return request<Recording>(`/api/recordings/${id}/trim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ start, end }),
+  });
+}
+
 /** Remove background noise with NVIDIA NemotronLabs RE-USE (server-side, async). */
 export function denoiseRecording(id: string) {
   return request<Recording>(`/api/recordings/${id}/denoise`, { method: "POST" });

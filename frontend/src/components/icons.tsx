@@ -165,3 +165,82 @@ export function StatusDot({ on }: { on: boolean }) {
     />
   );
 }
+
+export const PlusIcon = (p: IconProps) => base(<path d="M12 5v14M5 12h14" />, p);
+
+export const MicIcon = (p: IconProps) =>
+  base(
+    <>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />
+    </>,
+    p,
+  );
+
+export const SpeakerIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z" />
+      <path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" />
+    </>,
+    p,
+  );
+
+export const MuteIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z" />
+      <path d="m16 9.5 5 5M21 9.5l-5 5" />
+    </>,
+    p,
+  );
+
+export const ScissorsIcon = (p: IconProps) =>
+  base(
+    <>
+      <circle cx="6" cy="6" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M8.1 8.1 20 20M8.1 15.9 20 4" />
+    </>,
+    p,
+  );
+
+export const PenIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z" />
+      <path d="M14.5 6.5l3 3" />
+    </>,
+    p,
+  );
+
+export const HighlighterIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="m9 11-5 5v4h4l5-5" />
+      <path d="m9 11 6-6 4 4-6 6z" />
+      <path d="M3 21h8" />
+    </>,
+    p,
+  );
+
+export const UndoIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+    </>,
+    p,
+  );
+
+export const EyeOffIcon = (p: IconProps) =>
+  base(
+    <>
+      <path d="M3 3l18 18" />
+      <path d="M10.6 5.1A10 10 0 0 1 12 5c5 0 9 4.5 10 7a13 13 0 0 1-3.2 4.3M6.4 6.4C4.3 7.8 2.7 9.9 2 12c1 2.5 5 7 10 7a9.8 9.8 0 0 0 5.6-1.6" />
+      <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+    </>,
+    p,
+  );
+
+export const TypeIcon = (p: IconProps) => base(<path d="M5 6V4h14v2M12 4v16M9 20h6" />, p);

@@ -86,6 +86,18 @@ def test_upload_list_rename_stream_delete(client, sample_webm):
     assert list((Path(_TMP) / "videos").iterdir()) == []
 
 
+def test_upload_makes_share_ready_mp4_automatically(client, sample_webm):
+    rec = _upload(client, sample_webm).json()
+    assert rec["convert_status"] == "processing"  # started without pressing "Convert"
+    rec = client.get(f"/api/recordings/{rec['id']}").json()  # background task has run
+    assert rec["convert_status"] == "done" and rec["has_mp4"]
+    data = client.get(f"/api/recordings/{rec['id']}/file?format=mp4").content
+    out = Path(_TMP) / "share.mp4"
+    out.write_bytes(data)
+    info = subprocess.run([FFMPEG, "-hide_banner", "-i", str(out)], capture_output=True, text=True).stderr
+    assert "Video: h264" in info and "Audio: aac" in info
+
+
 def test_convert_to_mp4(client, sample_webm):
     rid = _upload(client, sample_webm).json()["id"]
     client.post(f"/api/recordings/{rid}/convert")
@@ -135,3 +147,18 @@ def test_captions_served_and_searchable(client, sample_webm):
 
     client.delete(f"/api/recordings/{rid}")
     assert not list((Path(_TMP) / "captions").glob(f"{rid}.*"))
+
+
+def test_trim_creates_new_mp4_and_keeps_original(client, sample_webm):
+    rid = _upload(client, sample_webm).json()["id"]
+    assert client.post(f"/api/recordings/{rid}/trim", json={"start": 1.5, "end": 1.7}).status_code == 400
+    r = client.post(f"/api/recordings/{rid}/trim", json={"start": 0.5, "end": 1.5})
+    assert r.status_code == 201
+    new = client.get(f"/api/recordings/{r.json()['id']}").json()  # background task has run
+    assert new["id"] != rid and new["title"].endswith("(trimmed)")
+    assert new["convert_status"] == "done" and new["has_mp4"] and new["size_bytes"] > 0
+    out = Path(_TMP) / "trimmed.mp4"
+    out.write_bytes(client.get(f"/api/recordings/{new['id']}/file").content)
+    info = subprocess.run([FFMPEG, "-hide_banner", "-i", str(out)], capture_output=True, text=True).stderr
+    assert "Video: h264" in info and "Duration: 00:00:01" in info
+    assert client.get(f"/api/recordings/{rid}").status_code == 200  # original still there

@@ -15,13 +15,14 @@ from .db import connect, init_db, row_to_dict
 from .media import (
     captions_path,
     convert_to_mp4,
-    denoise_recording,
-    denoise_then_transcribe,
+    denoise_then_convert,
     denoiser_health,
     make_thumbnail,
+    process_new_recording,
     remove_captions,
     transcribe_recording,
     transcriber_health,
+    trim_recording,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -123,7 +124,7 @@ def _start_denoise(rec_id: str, filename: str, background: BackgroundTasks) -> N
         conn.execute(
             "UPDATE recordings SET denoise_status = 'processing', denoise_error = NULL WHERE id = ?", (rec_id,)
         )
-    background.add_task(denoise_recording, rec_id, filename)
+    background.add_task(denoise_then_convert, rec_id, filename)
 
 
 def _mark_transcribing(rec_id: str) -> None:
@@ -191,8 +192,9 @@ async def upload_recording(
         "width": width,
         "height": height,
         "has_thumbnail": 0,
-        "mp4_filename": filename if mime == "video/mp4" else None,
-        "convert_status": "done" if mime == "video/mp4" else "none",
+        # a share-ready MP4 is made in the background whenever ffmpeg is available
+        "mp4_filename": filename if mime == "video/mp4" and not FFMPEG else None,
+        "convert_status": "processing" if FFMPEG else ("done" if mime == "video/mp4" else "none"),
         "denoise_status": "none",
         "transcript_status": "none",
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -204,20 +206,15 @@ async def upload_recording(
     background.add_task(make_thumbnail, rec_id, filename)
     want_denoise = denoise and bool(DENOISER_URL) and bool(FFMPEG)
     want_transcript = transcribe and bool(TRANSCRIBER_URL) and bool(FFMPEG)
-    if want_denoise and want_transcript:
-        # transcribe the clean audio once noise removal is done
+    if want_denoise:
         with connect() as conn:
             conn.execute("UPDATE recordings SET denoise_status = 'processing' WHERE id = ?", (rec_id,))
-        _mark_transcribing(rec_id)
-        background.add_task(denoise_then_transcribe, rec_id, filename)
-        row["denoise_status"] = row["transcript_status"] = "processing"
-    elif want_denoise:
-        _start_denoise(rec_id, filename, background)
         row["denoise_status"] = "processing"
-    elif want_transcript:
+    if want_transcript:
         _mark_transcribing(rec_id)
-        background.add_task(transcribe_recording, rec_id)
         row["transcript_status"] = "processing"
+    if want_denoise or want_transcript or FFMPEG:
+        background.add_task(process_new_recording, rec_id, filename, want_denoise, want_transcript)
     return _serialize(row)
 
 
@@ -293,6 +290,49 @@ def convert(rec_id: str, background: BackgroundTasks) -> Recording:
         conn.execute("UPDATE recordings SET convert_status = 'processing' WHERE id = ?", (rec_id,))
     background.add_task(convert_to_mp4, rec_id, row["filename"])
     return _serialize(_get_row(rec_id))
+
+
+class TrimRequest(BaseModel):
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+
+@app.post("/api/recordings/{rec_id}/trim", response_model=Recording, status_code=201)
+def trim(rec_id: str, body: TrimRequest, background: BackgroundTasks) -> Recording:
+    """Save [start, end] as a NEW recording (share-ready MP4). The original is left untouched."""
+    if not FFMPEG:
+        raise HTTPException(501, "ffmpeg is not installed on the server")
+    row = _get_row(rec_id)
+    end = min(body.end, row["duration_sec"]) if row["duration_sec"] else body.end
+    if end - body.start < 0.5:
+        raise HTTPException(400, "The trimmed part must be at least 0.5 seconds long")
+    new_id = uuid.uuid4().hex
+    filename = f"{new_id}.mp4"
+    new = {
+        "id": new_id,
+        "title": f"{row['title']} (trimmed)"[:200],
+        "filename": filename,
+        "mime_type": "video/mp4",
+        "size_bytes": 0,
+        "duration_sec": round(end - body.start, 3),
+        "mode": row["mode"],
+        "width": row["width"],
+        "height": row["height"],
+        "has_thumbnail": 0,
+        "mp4_filename": None,
+        "convert_status": "processing",  # becomes "done" when the file exists
+        "denoise_status": "none",
+        "transcript_status": "none",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cols = ", ".join(new)
+    marks = ", ".join("?" for _ in new)
+    with connect() as conn:
+        conn.execute(f"INSERT INTO recordings ({cols}) VALUES ({marks})", tuple(new.values()))
+    # cut from the clean-audio version when noise removal has run
+    source = row.get("denoised_filename") or row["filename"]
+    background.add_task(trim_recording, new_id, source, filename, body.start, end)
+    return _serialize(new)
 
 
 @app.post("/api/recordings/{rec_id}/denoise", response_model=Recording)
