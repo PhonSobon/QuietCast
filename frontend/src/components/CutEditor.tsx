@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { filmstripUrl } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import {
@@ -62,14 +61,15 @@ export function keptSegments(pieces: Piece[]): Segment[] {
  * is what you will get. Saving makes a new MP4; the original is kept.
  */
 export default function CutEditor({
-  recId,
+  filmstrip,
   duration: known,
   videoRef,
   busy,
   onCancel,
   onSave,
 }: {
-  recId: string;
+  /** Image with frames across the whole video for the timeline (URL), or null for a plain track */
+  filmstrip: string | null;
   duration: number;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   busy: boolean;
@@ -421,10 +421,10 @@ export default function CutEditor({
             aria-valuenow={Math.round(now)}
             aria-valuetext={fmtPrecise(now)}
           >
-            {stripOk && (
+            {stripOk && filmstrip && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={filmstripUrl(recId)}
+                src={filmstrip}
                 alt=""
                 draggable={false}
                 className="pointer-events-none absolute inset-0 h-full w-full object-fill opacity-90"

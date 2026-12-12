@@ -3,14 +3,14 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
-import { type Recording, captionsUrl, fileUrl, getRecording, watchUrl } from "@/lib/api";
+import { type Recording, SERVER_MODE, fileUrl, getRecording, watchUrl } from "@/lib/api";
 import { formatDate, formatDuration } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import SeekableVideo from "./SeekableVideo";
 import { CheckIcon, CopyIcon, DownloadIcon } from "./icons";
 import { Alert, Spinner } from "./ui";
 
-/** Viewer page for one recording: player, subtitles, download and copy link. No app controls. */
+/** Viewer page for one recording: player, download and copy link. No app controls. */
 export default function WatchPage() {
   const t = useT();
   const { id } = useParams<{ id: string }>();
@@ -19,6 +19,10 @@ export default function WatchPage() {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
+    if (!SERVER_MODE) {
+      setError(t("watch.noServer"));
+      return;
+    }
     let alive = true;
     getRecording(id)
       .then((r) => {
@@ -76,7 +80,6 @@ export default function WatchPage() {
           <SeekableVideo
             src={fileUrl(rec.id, rec.has_mp4 ? { format: "mp4" } : {})}
             className="aspect-video w-full"
-            subtitles={rec.has_transcript ? { src: captionsUrl(rec.id, "vtt"), label: "Khmer / English", srclang: "km" } : null}
           />
         ) : (
           <div className="grid aspect-video place-items-center text-sm text-muted">
@@ -91,7 +94,6 @@ export default function WatchPage() {
           <h1 className="khmer break-words text-xl font-semibold sm:text-2xl">{rec.title}</h1>
           <p className="mt-1 text-sm text-muted">
             {formatDate(rec.created_at)} · {formatDuration(rec.duration_sec)}
-            {rec.has_transcript && ` · ${t("card.hasSubs")}`}
           </p>
         </div>
         <div className="flex gap-2">

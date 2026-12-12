@@ -1,10 +1,8 @@
-# QuietCast: run everything with Docker
+# QuietCast with the server (library on your disk): run everything with Docker
 #
-#   cp .env.example .env        # add HF_TOKEN=hf_... for the speech-to-text model
 #   docker compose up --build   # then open http://localhost:3300
 #
-# The speech-to-text model is NOT baked into the image. It lives in ./transcriber/model
-# (mounted into the container) and is downloaded on first start if missing.
+# Optional settings (ports, public URL): copy .env.example to .env.
 
 services:
   frontend:
@@ -26,17 +24,7 @@ services:
     environment:
       STORAGE_DIR: /data
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3300,http://127.0.0.1:3300}
-      TRANSCRIBER_URL: http://transcriber:8002
     volumes:
-      - ${STORAGE_PATH:-./backend/storage}:/data   # recordings, thumbnails, subtitles, database
+      - ${STORAGE_PATH:-./backend/storage}:/data   # recordings, thumbnails, database
     restart: unless-stopped
 
-  transcriber:
-    build: ./transcriber
-    ports:
-      - "127.0.0.1:${TRANSCRIBER_PORT:-8302}:8002"
-    environment:
-      HF_TOKEN: ${HF_TOKEN:-}            # read from .env; only used to download the model once
-    volumes:
-      - ./transcriber/model:/app/model   # Sota ASR Khmer (personal/research license - never bake into images)
-    restart: unless-stopped

@@ -20,8 +20,6 @@ export interface Settings {
   countdown: 0 | 3 | 5 | 10;
   autoStopMin: number;
   autoUpload: boolean;
-  /** Speech to text / subtitles with Sota ASR (Khmer + English), made on the server after saving */
-  autoTranscribe: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -41,7 +39,6 @@ export const DEFAULT_SETTINGS: Settings = {
   countdown: 3,
   autoStopMin: 0,
   autoUpload: false,
-  autoTranscribe: false,
 };
 
 const KEY = "recorder.settings.v2";

@@ -5,14 +5,12 @@ import { type RefObject, useEffect, useRef } from "react";
 /**
  * Video player that works around browser-recorded WebM files having no duration
  * in their header (Chrome reports Infinity and the seek bar doesn't work).
- * Optionally shows a subtitles track (WebVTT).
  */
 export default function SeekableVideo({
   src,
   className = "",
   autoPlay = false,
   poster,
-  subtitles,
   videoRef,
   onTime,
 }: {
@@ -20,7 +18,6 @@ export default function SeekableVideo({
   className?: string;
   autoPlay?: boolean;
   poster?: string;
-  subtitles?: { src: string; label: string; srclang: string } | null;
   videoRef?: RefObject<HTMLVideoElement | null>;
   onTime?: (seconds: number) => void;
 }) {
@@ -44,18 +41,6 @@ export default function SeekableVideo({
     return () => v.removeEventListener("loadedmetadata", onMeta);
   }, [src, ref]);
 
-  // show subtitles by default once the track is loaded
-  useEffect(() => {
-    const v = ref.current;
-    if (!v || !subtitles) return;
-    const show = () => {
-      for (const t of Array.from(v.textTracks)) t.mode = "showing";
-    };
-    show();
-    v.textTracks.addEventListener?.("addtrack", show);
-    return () => v.textTracks.removeEventListener?.("addtrack", show);
-  }, [subtitles, ref]);
-
   return (
     <video
       ref={ref}
@@ -65,12 +50,8 @@ export default function SeekableVideo({
       autoPlay={autoPlay}
       playsInline
       preload="metadata"
-      // tracks from another origin (the API) need CORS
-      crossOrigin={subtitles ? "anonymous" : undefined}
       onTimeUpdate={onTime ? (e) => onTime(e.currentTarget.currentTime) : undefined}
       className={`bg-black ${className}`}
-    >
-      {subtitles && <track kind="subtitles" src={subtitles.src} srcLang={subtitles.srclang} label={subtitles.label} default />}
-    </video>
+    />
   );
 }

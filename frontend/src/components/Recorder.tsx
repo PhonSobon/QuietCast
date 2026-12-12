@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import LiveVideo from "./LiveVideo";
 import { AudioMixer, DEFAULT_MIXER, type MixerState, PEN_COLORS, PresenterToolbar, ScenesPanel } from "./LiveControls";
 import MicMeter from "./MicMeter";
+import { SERVER_MODE } from "@/lib/api";
 import ReviewPanel, { type ReviewResult } from "./ReviewPanel";
 import {
   CameraIcon,
-  CaptionsIcon,
   EyeOffIcon,
   KeyboardIcon,
   MicIcon,
@@ -17,12 +17,10 @@ import {
   PauseIcon,
   PlayIcon,
   SpeakerIcon,
-  StatusDot,
   StopIcon,
   TypeIcon,
 } from "./icons";
 import { Alert, Field, Group, Row, Segmented, Spinner, Tabs, Toggle } from "./ui";
-import { type Health, health } from "@/lib/api";
 import { formatDuration } from "@/lib/format";
 import { type TFunction, useT } from "@/lib/i18n";
 import {
@@ -83,7 +81,6 @@ export default function Recorder() {
   const [elapsedMs, setElapsedMs] = useState(0);
   const [result, setResult] = useState<ReviewResult | null>(null);
   const [saved, setSaved] = useState(false);
-  const [transcriber, setTranscriber] = useState<Health["transcriber"] | null>(null);
   const [liveAspect, setLiveAspect] = useState(16 / 9);
   const [tab, setTab] = useState<Tab>("video");
   const [scenes, setScenes] = useState<SceneInfo[]>([]);
@@ -109,13 +106,6 @@ export default function Recorder() {
     setSupport({ recording: isRecordingSupported(), screen });
     if (!screen && settingsRef.current.mode !== "camera") update({ mode: "camera" });
   }, [update]);
-
-  // Is the speech-to-text service available on the backend?
-  useEffect(() => {
-    health()
-      .then((h) => setTranscriber(h.transcriber))
-      .catch(() => setTranscriber({ available: false, languages: null, error: null }));
-  }, []);
 
   // Fall back to an available container if the saved one isn't supported
   useEffect(() => {
@@ -485,8 +475,6 @@ export default function Recorder() {
       <ReviewPanel
         result={result}
         autoUpload={settings.autoUpload}
-        autoTranscribe={settings.autoTranscribe && !!transcriber?.available}
-        transcriberAvailable={!!transcriber?.available}
         onSaved={() => setSaved(true)}
         onDone={resetToSetup}
       />
@@ -509,7 +497,7 @@ export default function Recorder() {
           label: t("tab.overlays"),
           badge: settings.decorations.title.enabled || settings.decorations.logo.enabled,
         },
-        { id: "options", label: t("tab.options"), badge: settings.autoTranscribe && !!transcriber?.available },
+        { id: "options", label: t("tab.options") },
       ];
   const currentTab: Tab = tabs.some((x) => x.id === tab) ? tab : tabs[0].id;
 
@@ -791,33 +779,11 @@ export default function Recorder() {
                   </Group>
                   <Group title={t("opt.after")}>
                     <Toggle
-                      label={t("opt.autoSave")}
-                      hint={t("opt.autoSaveHint")}
+                      label={SERVER_MODE ? t("opt.autoSave") : t("opt.autoSaveDraft")}
+                      hint={SERVER_MODE ? t("opt.autoSaveHint") : t("opt.autoSaveDraftHint")}
                       checked={settings.autoUpload}
                       onChange={(autoUpload) => update({ autoUpload })}
                     />
-                    <div className="space-y-1.5">
-                      <Toggle
-                        label={t("opt.subtitles")}
-                        icon={<CaptionsIcon />}
-                        hint={t("opt.subtitlesHint")}
-                        checked={settings.autoTranscribe}
-                        disabled={!transcriber?.available}
-                        onChange={(autoTranscribe) => update({ autoTranscribe })}
-                      />
-                      <p
-                        className={`flex items-center gap-1.5 text-xs ${
-                          transcriber?.available ? "text-emerald-400" : "text-amber-300/80"
-                        }`}
-                      >
-                        {transcriber !== null && <StatusDot on={transcriber.available} />}
-                        {transcriber === null
-                          ? t("svc.checking")
-                          : transcriber.available
-                            ? t("svc.ready")
-                            : t("svc.off")}
-                      </p>
-                    </div>
                   </Group>
                 </>
               )}

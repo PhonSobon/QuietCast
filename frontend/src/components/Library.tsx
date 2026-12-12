@@ -1,23 +1,20 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  type Caption,
   type LibraryIndex,
   type Recording,
   type SortOrder,
-  captionsUrl,
   convertRecording,
   deleteRecording,
+  filmstripUrl,
   fileUrl,
   getRecording,
-  getTranscript,
   health,
   libraryIndex,
   listRecordings,
   thumbnailUrl,
-  transcribeRecording,
   cutRecording,
   updateRecording,
   watchUrl,
@@ -27,7 +24,6 @@ import { type TFunction, useT } from "@/lib/i18n";
 import CutEditor from "./CutEditor";
 import SeekableVideo from "./SeekableVideo";
 import {
-  CaptionsIcon,
   CheckIcon,
   DownloadIcon,
   FolderIcon,
@@ -67,7 +63,6 @@ export default function Library() {
   const [tag, setTag] = useState<string | null>(null);
   const [sort, setSort] = useState<SortOrder>("newest");
   const [ffmpeg, setFfmpeg] = useState(false);
-  const [transcriberOk, setTranscriberOk] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
 
   const refreshIndex = useCallback(() => {
@@ -89,10 +84,7 @@ export default function Library() {
 
   useEffect(() => {
     health()
-      .then((h) => {
-        setFfmpeg(h.ffmpeg);
-        setTranscriberOk(h.transcriber.available);
-      })
+      .then((h) => setFfmpeg(h.ffmpeg))
       .catch(() => {});
     refreshIndex();
   }, [refreshIndex]);
@@ -102,9 +94,9 @@ export default function Library() {
     return () => clearTimeout(id);
   }, [load, query]);
 
-  // refresh items whose MP4 / trim / subtitles are still being made
+  // refresh items whose MP4 / cut copy is still being made
   useEffect(() => {
-    const pending = items.filter((r) => r.convert_status === "processing" || r.transcript_status === "processing");
+    const pending = items.filter((r) => r.convert_status === "processing");
     if (!pending.length) return;
     const id = setInterval(async () => {
       const updated = await Promise.all(pending.map((r) => getRecording(r.id).catch(() => r)));
@@ -294,7 +286,6 @@ export default function Library() {
         <RecordingModal
           rec={open}
           ffmpeg={ffmpeg}
-          transcriberOk={transcriberOk}
           index={index}
           onClose={() => setOpenId(null)}
           onChange={replace}
@@ -383,9 +374,7 @@ function Card({
     ? rec.convert_status === "failed"
       ? t("card.trimFailed")
       : t("card.trimming")
-    : rec.transcript_status === "processing"
-      ? t("card.subtitling")
-      : null;
+    : null;
   return (
     <article className="card group overflow-hidden transition hover:border-white/20">
       <button onClick={onOpen} className="block w-full text-left" aria-label={t("card.open", { title: rec.title })}>
@@ -407,11 +396,6 @@ function Card({
           <span className="absolute bottom-2 right-2 rounded-md bg-black/75 px-1.5 py-0.5 font-mono text-xs">
             {formatDuration(rec.duration_sec)}
           </span>
-          {rec.has_transcript && (
-            <span className="absolute bottom-2 left-2 rounded-md bg-black/75 px-1.5 py-0.5 text-xs font-semibold" title={t("card.hasSubs")}>
-              CC
-            </span>
-          )}
           {status && (
             <span className="absolute left-2 top-2 flex items-center gap-1.5 rounded-md bg-black/75 px-2 py-0.5 text-xs">
               {rec.convert_status !== "failed" && <Spinner className="h-3 w-3" />}
@@ -451,7 +435,6 @@ function Card({
 function RecordingModal({
   rec,
   ffmpeg,
-  transcriberOk,
   index,
   onClose,
   onChange,
@@ -460,7 +443,6 @@ function RecordingModal({
 }: {
   rec: Recording;
   ffmpeg: boolean;
-  transcriberOk: boolean;
   index: LibraryIndex | null;
   onClose: () => void;
   onChange: (r: Recording) => void;
@@ -478,27 +460,7 @@ function RecordingModal({
   const [err, setErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [captions, setCaptions] = useState<Caption[] | null>(null);
-  const [now, setNow] = useState(0);
-  const [showSubs, setShowSubs] = useState(true);
-  // cache-buster for the subtitles file: changes each time a (new) transcript becomes available
-  const captionsVersion = useMemo(() => (rec.has_transcript ? Date.now().toString(36) : ""), [rec.has_transcript]);
   const orgDirty = folder.trim() !== rec.folder || tags.join(",") !== rec.tags.join(",");
-
-  // load the transcript once it exists (and again after "Run again")
-  useEffect(() => {
-    if (!rec.has_transcript) {
-      setCaptions(null);
-      return;
-    }
-    let alive = true;
-    getTranscript(rec.id)
-      .then((x) => alive && setCaptions(x.captions))
-      .catch(() => alive && setCaptions([]));
-    return () => {
-      alive = false;
-    };
-  }, [rec.id, rec.has_transcript, rec.transcript_status]);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -547,18 +509,11 @@ function RecordingModal({
   };
 
   const convert = () => run(async () => onChange(await convertRecording(rec.id)));
-  const transcribe = () => run(async () => onChange(await transcribeRecording(rec.id)));
-  const seek = (s: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.currentTime = s;
-    void v.play().catch(() => {});
-  };
 
   return (
     <Modal onClose={onClose} label={rec.title} className="max-w-5xl">
       <div className="grid lg:grid-cols-[minmax(0,1fr)_320px]">
-        {/* Left: video, trim and subtitles */}
+        {/* Left: video and cut editor */}
         <div className="min-w-0">
           {fileNotReady(rec) ? (
             <div className="grid aspect-video w-full place-items-center bg-black text-sm text-muted">
@@ -576,12 +531,6 @@ function RecordingModal({
               autoPlay
               className="aspect-video max-h-[62vh] w-full"
               videoRef={videoRef}
-              onTime={setNow}
-              subtitles={
-                showSubs && rec.has_transcript
-                  ? { src: captionsUrl(rec.id, "vtt", false, captionsVersion), label: "Khmer / English", srclang: "km" }
-                  : null
-              }
             />
           )}
 
@@ -595,7 +544,7 @@ function RecordingModal({
 
             {trimming && (
               <CutEditor
-                recId={rec.id}
+                filmstrip={filmstripUrl(rec.id)}
                 duration={rec.duration_sec}
                 videoRef={videoRef}
                 busy={busy}
@@ -611,75 +560,6 @@ function RecordingModal({
               />
             )}
 
-            {/* Speech to text / subtitles (Sota ASR Khmer) */}
-            <section className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="flex items-center gap-1.5 text-sm font-semibold">
-                  <CaptionsIcon /> {t("subs.title")}
-                </h3>
-                {rec.transcript_status === "processing" ? (
-                  <span className="flex items-center gap-2 text-sm text-gray-300">
-                    <Spinner className="h-3 w-3" /> {t("subs.working")}
-                  </span>
-                ) : (
-                  <button
-                    className="btn btn-secondary py-1.5 text-xs"
-                    onClick={transcribe}
-                    disabled={busy || !transcriberOk}
-                    title={transcriberOk ? undefined : t("svc.off")}
-                  >
-                    {rec.has_transcript ? t("subs.again") : rec.transcript_status === "failed" ? t("subs.retry") : t("subs.make")}
-                  </button>
-                )}
-                {rec.has_transcript && (
-                  <>
-                    <label className="flex cursor-pointer items-center gap-1.5 text-sm text-gray-300">
-                      <input
-                        type="checkbox"
-                        className="accent-[var(--color-brand)]"
-                        checked={showSubs}
-                        onChange={(e) => setShowSubs(e.target.checked)}
-                      />
-                      {t("subs.show")}
-                    </label>
-                    <div className="ml-auto flex gap-1">
-                      {(["srt", "vtt", "txt"] as const).map((f) => (
-                        <a key={f} className="btn btn-ghost px-2 py-1 text-xs" href={captionsUrl(rec.id, f, true)}>
-                          <DownloadIcon className="h-3.5 w-3.5" /> {f.toUpperCase()}
-                        </a>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-              {!transcriberOk && rec.transcript_status !== "processing" && !rec.has_transcript && (
-                <p className="text-xs text-muted">{t("svc.off")}</p>
-              )}
-              {rec.transcript_status === "failed" && rec.transcript_error && (
-                <p className="text-xs text-red-300">{t("subs.failed", { e: rec.transcript_error })}</p>
-              )}
-              {rec.has_transcript && captions && (
-                <ol className="max-h-56 space-y-0.5 overflow-y-auto rounded-xl bg-white/[0.03] p-1.5">
-                  {captions.length === 0 && <li className="p-2 text-xs text-muted">{t("subs.none")}</li>}
-                  {captions.map((c, i) => {
-                    const active = now >= c.start && now < c.end;
-                    return (
-                      <li key={i}>
-                        <button
-                          onClick={() => seek(c.start)}
-                          className={`flex w-full gap-3 rounded-md px-2 py-1 text-left transition ${
-                            active ? "bg-brand/15 text-white" : "text-gray-300 hover:bg-white/5"
-                          }`}
-                        >
-                          <span className="shrink-0 font-mono text-xs leading-6 text-muted">{formatDuration(c.start)}</span>
-                          <span className="khmer leading-6">{c.text}</span>
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ol>
-              )}
-            </section>
           </div>
         </div>
 

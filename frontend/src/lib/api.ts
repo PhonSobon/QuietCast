@@ -1,4 +1,11 @@
-export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
+/** The QuietCast backend. Leave NEXT_PUBLIC_API_URL unset (e.g. on Vercel) to run in the browser only. */
+export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
+
+/**
+ * true: recordings are saved to the backend's library (self-hosted).
+ * false: nothing leaves the browser; recordings are kept as drafts in this browser (IndexedDB).
+ */
+export const SERVER_MODE = API_URL !== "";
 
 export type RecordingMode = "screen" | "camera" | "screen_camera";
 
@@ -7,7 +14,6 @@ export type JobStatus = "none" | "processing" | "done" | "failed";
 export interface Health {
   status: string;
   ffmpeg: boolean;
-  transcriber: { available: boolean; languages: string[] | null; error: string | null };
 }
 
 export interface Recording {
@@ -22,9 +28,6 @@ export interface Recording {
   has_thumbnail: boolean;
   has_mp4: boolean;
   convert_status: JobStatus;
-  has_transcript: boolean;
-  transcript_status: JobStatus;
-  transcript_error: string | null;
   /** "" = not in a folder */
   folder: string;
   tags: string[];
@@ -113,34 +116,6 @@ export function cutRecording(id: string, segments: { start: number; end: number 
   });
 }
 
-/** Speech to text (Khmer / English) with Sota ASR; makes subtitles (server-side, async). */
-export function transcribeRecording(id: string) {
-  return request<Recording>(`/api/recordings/${id}/transcribe`, { method: "POST" });
-}
-
-export interface Caption {
-  start: number;
-  end: number;
-  text: string;
-}
-
-export interface Transcript {
-  text: string;
-  seconds: number;
-  captions: Caption[];
-}
-
-export function getTranscript(id: string) {
-  return request<Transcript>(`/api/recordings/${id}/transcript`);
-}
-
-export function captionsUrl(id: string, format: "vtt" | "srt" | "txt" = "vtt", download = false, version = "") {
-  const p = new URLSearchParams({ format });
-  if (download) p.set("download", "true");
-  if (version) p.set("v", version);
-  return `${API_URL}/api/recordings/${id}/captions?${p}`;
-}
-
 export function fileUrl(id: string, opts: { format?: "original" | "mp4"; download?: boolean } = {}) {
   const p = new URLSearchParams();
   if (opts.format) p.set("format", opts.format);
@@ -169,8 +144,6 @@ export interface UploadMeta {
   mode: RecordingMode;
   width?: number;
   height?: number;
-  /** Make subtitles (speech to text) after upload */
-  transcribe?: boolean;
   folder?: string;
   tags?: string[];
 }
@@ -191,7 +164,6 @@ export function uploadRecording(
     form.append("mode", meta.mode);
     if (meta.width) form.append("width", String(meta.width));
     if (meta.height) form.append("height", String(meta.height));
-    if (meta.transcribe) form.append("transcribe", "true");
     if (meta.folder) form.append("folder", meta.folder);
     if (meta.tags?.length) form.append("tags", meta.tags.join(","));
 

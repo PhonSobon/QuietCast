@@ -29,14 +29,9 @@ html[lang="km"] body {
   line-height: 1.6;
 }
 
-/* Khmer text: transcript lines and on-video subtitles */
-.khmer,
-video::cue {
+/* Khmer text: titles and names */
+.khmer {
   font-family: var(--font-khmer);
-}
-video::cue {
-  background: rgba(0, 0, 0, 0.75);
-  line-height: 1.5;
 }
 
 /* Visible keyboard focus everywhere, invisible for mouse clicks */

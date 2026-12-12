@@ -5,7 +5,7 @@ Thanks for your interest in improving QuietCast! Bug reports, ideas and pull req
 ## Getting started
 
 1. Fork the repository and clone your fork.
-2. Follow **Run it** in `README.md` to start the frontend, the backend and (optionally) the speech-to-text service.
+2. Follow **Run it on your computer** in `README.md` to start the frontend (and, for the server version, the backend).
 3. Create a branch: `git checkout -b feature/my-change`.
 
 ## Before opening a pull request
@@ -22,7 +22,7 @@ cd backend && pip install -r requirements.txt -r requirements-dev.txt && pytest
 
 - Keep pull requests focused: one feature or fix per PR.
 - Describe what changed and how you tested it. Screenshots help for UI changes.
-- Don't commit recordings, `.env` files, virtual environments or the downloaded model (`transcriber/model/`).
+- Don't commit recordings, `.env` files or virtual environments.
 
 ## Reporting bugs
 

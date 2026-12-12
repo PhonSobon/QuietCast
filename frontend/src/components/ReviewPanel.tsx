@@ -2,34 +2,33 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type LibraryIndex, type Recording, libraryIndex, uploadRecording, watchUrl } from "@/lib/api";
+import { type LibraryIndex, type Recording, SERVER_MODE, libraryIndex, uploadRecording, watchUrl } from "@/lib/api";
+import { saveDraft } from "@/lib/drafts";
+import { makeThumbnail } from "@/lib/frames";
 import { defaultTitle, downloadBlob, formatBytes, formatDuration, safeFilename } from "@/lib/format";
 import { useT } from "@/lib/i18n";
 import type { Mode, RecordingResult } from "@/lib/recorder";
 import SeekableVideo from "./SeekableVideo";
-import { ArrowRightIcon, CaptionsIcon, CheckIcon, CopyIcon, DownloadIcon, RecordIcon, UploadCloudIcon } from "./icons";
-import { Alert, Field, FolderInput, TagInput, Toggle } from "./ui";
+import { ArrowRightIcon, CheckIcon, CopyIcon, DownloadIcon, FolderIcon, RecordIcon, UploadCloudIcon } from "./icons";
+import { Alert, Field, FolderInput, Spinner, TagInput } from "./ui";
 
 export type ReviewResult = RecordingResult & { url: string; mode: Mode };
 
 type UploadState =
   | { status: "idle" }
   | { status: "uploading"; progress: number }
-  | { status: "done"; recording: Recording }
+  | { status: "done"; recording: Recording | null }
   | { status: "error"; message: string };
 
 export default function ReviewPanel({
   result,
   autoUpload,
-  autoTranscribe,
-  transcriberAvailable,
   onSaved,
   onDone,
 }: {
   result: ReviewResult;
+  /** Save as soon as the recording stops (to the library, or as a draft in this browser) */
   autoUpload: boolean;
-  autoTranscribe: boolean;
-  transcriberAvailable: boolean;
   onSaved: () => void;
   onDone: () => void;
 }) {
@@ -40,7 +39,6 @@ export default function ReviewPanel({
   const [index, setIndex] = useState<LibraryIndex | null>(null);
   const [upload, setUpload] = useState<UploadState>({ status: "idle" });
   const [downloaded, setDownloaded] = useState(false);
-  const [transcribe, setTranscribe] = useState(autoTranscribe);
   const [copied, setCopied] = useState(false);
   const abortRef = useRef<(() => void) | null>(null);
   const autoStarted = useRef(false);
@@ -51,12 +49,35 @@ export default function ReviewPanel({
 
   // existing folders and tags, offered as suggestions
   useEffect(() => {
+    if (!SERVER_MODE) return;
     libraryIndex()
       .then(setIndex)
       .catch(() => {});
   }, []);
 
+  // browser-only version: keep the recording as a draft in this browser (nothing is uploaded)
+  const saveLocal = useCallback(async () => {
+    setUpload({ status: "uploading", progress: 0 });
+    try {
+      await saveDraft({
+        title: title.trim() || t("review.untitled"),
+        blob: result.blob,
+        mimeType: result.mimeType,
+        durationSec: result.durationSec,
+        width: result.width ?? null,
+        height: result.height ?? null,
+        mode: result.mode,
+        thumb: await makeThumbnail(result.blob),
+      });
+      setUpload({ status: "done", recording: null });
+      onSaved();
+    } catch (e) {
+      setUpload({ status: "error", message: e instanceof Error ? e.message : String(e) });
+    }
+  }, [result, title, onSaved, t]);
+
   const save = useCallback(async () => {
+    if (!SERVER_MODE) return saveLocal();
     setUpload({ status: "uploading", progress: 0 });
     const { promise, abort } = uploadRecording(
       result.blob,
@@ -66,7 +87,6 @@ export default function ReviewPanel({
         mode: result.mode,
         width: result.width,
         height: result.height,
-        transcribe,
         folder: folder.trim(),
         tags,
       },
@@ -82,7 +102,7 @@ export default function ReviewPanel({
     } finally {
       abortRef.current = null;
     }
-  }, [result, title, transcribe, folder, tags, onSaved, t]);
+  }, [result, title, folder, tags, onSaved, t, saveLocal]);
 
   useEffect(() => {
     if (autoUpload && !autoStarted.current) {
@@ -145,6 +165,8 @@ export default function ReviewPanel({
               onChange={(e) => setTitle(e.target.value)}
             />
           </Field>
+          {SERVER_MODE && (
+            <>
           <Field label={t("org.folder")} htmlFor="rec-folder">
             <FolderInput
               id="rec-folder"
@@ -166,16 +188,7 @@ export default function ReviewPanel({
               disabled={locked}
             />
           </div>
-
-          {upload.status !== "done" && (
-            <Toggle
-              label={t("review.subtitles")}
-              icon={<CaptionsIcon />}
-              hint={transcriberAvailable ? t("review.subtitlesHint") : t("svc.off")}
-              checked={transcribe}
-              disabled={!transcriberAvailable || locked}
-              onChange={setTranscribe}
-            />
+            </>
           )}
 
           <div className="space-y-2 border-t border-line pt-4">
@@ -183,11 +196,18 @@ export default function ReviewPanel({
               <>
                 {upload.status === "error" && <Alert>{upload.message}</Alert>}
                 <button className="btn btn-primary w-full py-2.5" onClick={save}>
-                  <UploadCloudIcon /> {upload.status === "error" ? t("review.retry") : t("review.save")}
+                  {SERVER_MODE ? <UploadCloudIcon /> : <FolderIcon />}{" "}
+                  {upload.status === "error" ? t("review.retry") : SERVER_MODE ? t("review.save") : t("review.saveDraft")}
                 </button>
+                {!SERVER_MODE && <p className="text-xs text-muted">{t("review.draftHint")}</p>}
               </>
             )}
-            {upload.status === "uploading" && (
+            {upload.status === "uploading" && !SERVER_MODE && (
+              <p className="flex items-center gap-2 text-sm text-muted">
+                <Spinner className="h-3.5 w-3.5" /> {t("review.savingDraft")}
+              </p>
+            )}
+            {upload.status === "uploading" && SERVER_MODE && (
               <div className="space-y-2 rounded-xl bg-white/[0.04] p-3">
                 <div className="h-2 overflow-hidden rounded-full bg-white/10">
                   <div className="h-full bg-brand transition-[width]" style={{ width: `${Math.round(upload.progress * 100)}%` }} />
@@ -200,17 +220,26 @@ export default function ReviewPanel({
                 </div>
               </div>
             )}
-            {upload.status === "done" && (
+            {upload.status === "done" && !upload.recording && (
+              <div className="space-y-2">
+                <Alert tone="success">
+                  <p className="font-medium">{t("review.draftSaved")}</p>
+                </Alert>
+                <Link href="/library" className="btn btn-secondary w-full">
+                  {t("review.openDrafts")} <ArrowRightIcon className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+            )}
+            {upload.status === "done" && upload.recording && (
               <div className="space-y-2">
                 <Alert tone="success">
                   <p className="font-medium">{t("review.saved")}</p>
                   <p className="text-xs opacity-80">
                     {upload.recording.convert_status === "processing" && t("review.makingMp4")}
-                    {upload.recording.transcript_status === "processing" && ` ${t("review.makingSubs")}`}
                   </p>
                 </Alert>
                 <div className="grid grid-cols-2 gap-2">
-                  <button className="btn btn-secondary" onClick={() => void copyLink(upload.recording.id)}>
+                  <button className="btn btn-secondary" onClick={() => void copyLink(upload.recording!.id)}>
                     {copied ? <CheckIcon className="text-emerald-400" /> : <CopyIcon />}
                     {copied ? t("share.copied") : t("share.copy")}
                   </button>
@@ -224,7 +253,7 @@ export default function ReviewPanel({
               <DownloadIcon /> {downloaded ? t("review.downloadAgain") : t("review.download")}
             </button>
             {ext === "webm" && upload.status !== "done" && (
-              <p className="text-xs text-amber-200/80">{t("review.webmNote")}</p>
+              <p className="text-xs text-amber-200/80">{SERVER_MODE ? t("review.webmNote") : t("review.webmNoteDraft")}</p>
             )}
           </div>
 

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { FolderIcon, RecordIcon } from "./icons";
+import { SERVER_MODE } from "@/lib/api";
 import { useLang, useT } from "@/lib/i18n";
 
 export default function Nav() {
@@ -13,7 +14,7 @@ export default function Nav() {
   if (pathname.startsWith("/watch/")) return null;
   const links = [
     { href: "/", label: t("nav.record"), icon: <RecordIcon className="h-3 w-3" /> },
-    { href: "/library", label: t("nav.library"), icon: <FolderIcon className="h-4 w-4" /> },
+    { href: "/library", label: SERVER_MODE ? t("nav.library") : t("nav.drafts"), icon: <FolderIcon className="h-4 w-4" /> },
   ];
   return (
     <header className="sticky top-0 z-30 border-b border-line bg-ink/85 backdrop-blur-md">

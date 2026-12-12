@@ -11,20 +11,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .config import CORS_ORIGINS, FFMPEG, MAX_UPLOAD_MB, THUMBS_DIR, TRANSCRIBER_URL, VIDEOS_DIR
+from .config import CORS_ORIGINS, FFMPEG, MAX_UPLOAD_MB, THUMBS_DIR, VIDEOS_DIR
 from .db import connect, init_db, row_to_dict
 from .media import (
-    captions_path,
     FILMSTRIP_FRAMES,
     convert_to_mp4,
     cut_recording,
     filmstrip_path,
     make_filmstrip,
     make_thumbnail,
-    process_new_recording,
-    remove_captions,
-    transcribe_recording,
-    transcriber_health,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -61,9 +56,6 @@ class Recording(BaseModel):
     has_thumbnail: bool
     has_mp4: bool
     convert_status: str
-    has_transcript: bool
-    transcript_status: str
-    transcript_error: str | None
     folder: str
     tags: list[str]
     created_at: str
@@ -107,9 +99,6 @@ def _serialize(row: dict) -> Recording:
         has_thumbnail=bool(row["has_thumbnail"]),
         has_mp4=bool(row["mp4_filename"]),
         convert_status=row["convert_status"],
-        has_transcript=(row.get("transcript_status") or "none") == "done",
-        transcript_status=row.get("transcript_status") or "none",
-        transcript_error=row.get("transcript_error"),
         folder=row.get("folder") or "",
         tags=_load_tags(row.get("tags")),
         created_at=row["created_at"],
@@ -130,19 +119,7 @@ def _safe_name(title: str) -> str:
 
 @app.get("/api/health")
 def health() -> dict:
-    tr = transcriber_health()
-    return {
-        "status": "ok",
-        "ffmpeg": bool(FFMPEG),
-        "transcriber": {"available": bool(tr.get("ok")) and bool(FFMPEG), "languages": tr.get("languages"), "error": tr.get("error")},
-    }
-
-
-def _mark_transcribing(rec_id: str) -> None:
-    with connect() as conn:
-        conn.execute(
-            "UPDATE recordings SET transcript_status = 'processing', transcript_error = NULL WHERE id = ?", (rec_id,)
-        )
+    return {"status": "ok", "ffmpeg": bool(FFMPEG)}
 
 
 SORTS = {
@@ -164,8 +141,8 @@ def list_recordings(
     """List recordings. `folder=""` means "not in a folder"; leave it out for all folders."""
     where, params = [], []
     if q:
-        where.append("(title LIKE ? OR transcript_text LIKE ?)")  # search inside transcripts too
-        params += [f"%{q}%", f"%{q}%"]
+        where.append("title LIKE ?")
+        params.append(f"%{q}%")
     if folder is not None:
         where.append("folder = ?")
         params.append(folder.strip())
@@ -209,7 +186,6 @@ async def upload_recording(
     mode: Literal["screen", "camera", "screen_camera"] = Form("screen"),
     width: int | None = Form(None),
     height: int | None = Form(None),
-    transcribe: bool = Form(False),
     folder: str = Form(""),
     tags: str = Form(""),  # comma-separated
 ) -> Recording:
@@ -250,7 +226,6 @@ async def upload_recording(
         # a share-ready MP4 is made in the background whenever ffmpeg is available
         "mp4_filename": filename if mime == "video/mp4" and not FFMPEG else None,
         "convert_status": "processing" if FFMPEG else ("done" if mime == "video/mp4" else "none"),
-        "transcript_status": "none",
         "folder": folder.strip()[:60],
         "tags": json.dumps(_clean_tags(tags.split(",")), ensure_ascii=False),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -260,12 +235,8 @@ async def upload_recording(
     with connect() as conn:
         conn.execute(f"INSERT INTO recordings ({cols}) VALUES ({marks})", tuple(row.values()))
     background.add_task(make_thumbnail, rec_id, filename)
-    want_transcript = transcribe and bool(TRANSCRIBER_URL) and bool(FFMPEG)
-    if want_transcript:
-        _mark_transcribing(rec_id)
-        row["transcript_status"] = "processing"
-    if want_transcript or FFMPEG:
-        background.add_task(process_new_recording, rec_id, filename, want_transcript)
+    if FFMPEG:
+        background.add_task(convert_to_mp4, rec_id, filename)
     return _serialize(row)
 
 
@@ -302,7 +273,6 @@ def delete_recording(rec_id: str) -> None:
             (VIDEOS_DIR / extra).unlink(missing_ok=True)
     (THUMBS_DIR / f"{rec_id}.jpg").unlink(missing_ok=True)
     filmstrip_path(rec_id).unlink(missing_ok=True)
-    remove_captions(rec_id)
     with connect() as conn:
         conn.execute("DELETE FROM recordings WHERE id = ?", (rec_id,))
 
@@ -396,7 +366,6 @@ def _new_cut(row: dict, segments: list[tuple[float, float]], suffix: str, backgr
         "has_thumbnail": 0,
         "mp4_filename": None,
         "convert_status": "processing",  # becomes "done" when the file exists
-        "transcript_status": "none",
         "folder": row.get("folder") or "",
         "tags": row.get("tags") or "[]",
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -433,44 +402,3 @@ def get_filmstrip(rec_id: str):
         if not (VIDEOS_DIR / name).exists() or not make_filmstrip(rec_id, name, row["duration_sec"]):
             raise HTTPException(404, "Could not make a filmstrip")
     return FileResponse(path, media_type="image/jpeg", headers={"X-Frames": str(FILMSTRIP_FRAMES)})
-
-
-@app.post("/api/recordings/{rec_id}/transcribe", response_model=Recording)
-def transcribe(rec_id: str, background: BackgroundTasks) -> Recording:
-    """Speech to text (Khmer, English, mixed) with Sota ASR; makes subtitles. Runs in the background."""
-    if not FFMPEG:
-        raise HTTPException(501, "ffmpeg is not installed on the server")
-    if not TRANSCRIBER_URL:
-        raise HTTPException(501, "Speech to text is disabled (TRANSCRIBER_URL is empty)")
-    row = _get_row(rec_id)
-    if row["transcript_status"] == "processing":
-        return _serialize(row)
-    _mark_transcribing(rec_id)
-    background.add_task(transcribe_recording, rec_id)
-    return _serialize(_get_row(rec_id))
-
-
-@app.get("/api/recordings/{rec_id}/transcript")
-def get_transcript(rec_id: str):
-    """Full transcript: text, caption lines with times, and word timings."""
-    _get_row(rec_id)
-    path = captions_path(rec_id, "json")
-    if not path.exists():
-        raise HTTPException(404, "No transcript yet")
-    return FileResponse(path, media_type="application/json")
-
-
-@app.get("/api/recordings/{rec_id}/captions")
-def get_captions(rec_id: str, format: Literal["vtt", "srt", "txt"] = "vtt", download: bool = False):
-    """Subtitles as WebVTT (for the player), SRT (for YouTube / editors) or plain text."""
-    row = _get_row(rec_id)
-    path = captions_path(rec_id, format)
-    if not path.exists():
-        raise HTTPException(404, "No subtitles yet")
-    media = {"vtt": "text/vtt", "srt": "application/x-subrip", "txt": "text/plain"}[format]
-    return FileResponse(
-        path,
-        media_type=f"{media}; charset=utf-8",
-        filename=f"{_safe_name(row['title'])}.{format}",
-        content_disposition_type="attachment" if download else "inline",
-    )

@@ -9,10 +9,9 @@ from pathlib import Path
 
 import pytest
 
-# Isolated storage, and no transcriber, before the app is imported
+# Isolated storage, before the app is imported
 _TMP = tempfile.mkdtemp(prefix="recorder-test-")
 os.environ["STORAGE_DIR"] = _TMP
-os.environ["TRANSCRIBER_URL"] = "http://127.0.0.1:9"  # nothing listens here
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi.testclient import TestClient  # noqa: E402
@@ -49,7 +48,7 @@ def _upload(client, data: bytes, **form):
 def test_health(client):
     body = client.get("/api/health").json()
     assert body["status"] == "ok"
-    assert "denoiser" not in body  # AI noise removal was removed
+    assert "denoiser" not in body and "transcriber" not in body  # AI models were removed
 
 
 def test_rejects_non_video(client):
@@ -135,34 +134,10 @@ def test_folders_tags_and_sorting(client, sample_webm):
     assert trimmed["folder"] == "Lessons" and trimmed["tags"] == ["khmer", "demo"]  # a trim keeps its place
 
 
-def test_transcribe_fails_cleanly_without_service(client, sample_webm):
-    assert client.get("/api/health").json()["transcriber"]["available"] is False
-    rid = _upload(client, sample_webm, transcribe="true").json()["id"]
-    rec = client.get(f"/api/recordings/{rid}").json()
-    assert rec["transcript_status"] == "failed" and not rec["has_transcript"]
-    assert "transcriber" in rec["transcript_error"].lower()
-    assert client.get(f"/api/recordings/{rid}/captions").status_code == 404
-    assert client.get(f"/api/recordings/{rid}/transcript").status_code == 404
-
-
-def test_captions_served_and_searchable(client, sample_webm):
-    from app.media import _set_transcript, _write_captions
-
-    rid = _upload(client, sample_webm).json()["id"]
-    data = {"text": "សួស្តី hello world", "captions": [{"start": 0.1, "end": 1.25, "text": "សួស្តី hello world"}]}
-    _write_captions(rid, data)
-    _set_transcript(rid, "done", None, data["text"])
-
-    vtt = client.get(f"/api/recordings/{rid}/captions")
-    assert vtt.status_code == 200 and vtt.text.startswith("WEBVTT")
-    assert "00:00:00.100 --> 00:00:01.250" in vtt.text and "សួស្តី" in vtt.text
-    srt = client.get(f"/api/recordings/{rid}/captions?format=srt&download=true")
-    assert "00:00:00,100 --> 00:00:01,250" in srt.text and "attachment" in srt.headers["content-disposition"]
-    assert client.get(f"/api/recordings/{rid}/transcript").json()["text"] == data["text"]
-    assert any(r["id"] == rid for r in client.get("/api/recordings?q=សួស្តី").json())  # search transcript text
-
-    client.delete(f"/api/recordings/{rid}")
-    assert not list((Path(_TMP) / "captions").glob(f"{rid}.*"))
+def test_search_by_title(client, sample_webm):
+    rid = _upload(client, sample_webm, title="សួស្តី hello").json()["id"]
+    assert any(r["id"] == rid for r in client.get("/api/recordings?q=សួស្តី").json())
+    assert client.get(f"/api/recordings/{rid}/captions").status_code == 404  # subtitles were removed
 
 
 def test_trim_creates_new_mp4_and_keeps_original(client, sample_webm):
